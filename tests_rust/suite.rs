@@ -7875,6 +7875,217 @@ mod mdm_stability_regression_tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn healthy_tail_does_not_churn_new_connections_and_respects_cap() {
+        let total_len: usize = 6 * 1024 * 1024;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..total_len)
+                .map(|i| ((i.wrapping_mul(73) ^ (i >> 5)) & 0xff) as u8)
+                .collect(),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let multi_req_count = Arc::new(AtomicUsize::new(0));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let peak_conns = Arc::new(AtomicUsize::new(0));
+
+        let payload_srv = Arc::clone(&payload);
+        let multi_srv = Arc::clone(&multi_req_count);
+        let active_srv = Arc::clone(&active_conns);
+        let peak_srv = Arc::clone(&peak_conns);
+        let srv = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(conn) => conn,
+                    Err(_) => break,
+                };
+                let data = Arc::clone(&payload_srv);
+                let multi = Arc::clone(&multi_srv);
+                let active = Arc::clone(&active_srv);
+                let peak = Arc::clone(&peak_srv);
+                tokio::spawn(async move {
+                    let _ = stream.set_nodelay(true);
+                    let Some(req) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    let total = data.len();
+                    let Some((start, end)) = parse_range_header(&req, total) else {
+                        return;
+                    };
+                    let len = end - start + 1;
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    );
+                    if len == 1 {
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&data[start..=end]).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+
+                    let idx = multi.fetch_add(1, Ordering::SeqCst);
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+
+                    if stream.write_all(head.as_bytes()).await.is_ok() {
+                        // Make segment 0 slightly slower so siblings finish early and would
+                        // trigger tail splitting if healthy near-completion protection failed.
+                        if idx == 0 {
+                            tokio::time::sleep(Duration::from_millis(90)).await;
+                        }
+                        let _ = stream.write_all(&data[start..=end]).await;
+                        let _ = stream.flush().await;
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let dir = super::scratch("mdm_no_tail_churn");
+        let mut item = DownloadItem::new(&format!("http://127.0.0.1:{port}/healthy_tail.bin"));
+        item.save_path = dir.join("healthy_tail.bin").to_string_lossy().into_owned();
+        item.max_connections = 8;
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_ctl_tx, ctl_rx) = tokio::sync::watch::channel(false);
+        let final_item = DownloadRunner::new(item, dir, tx).run(ctl_rx).await;
+
+        assert_eq!(
+            final_item.status,
+            status::COMPLETED,
+            "err={:?}",
+            final_item.error_message
+        );
+        assert_eq!(std::fs::read(&final_item.save_path).unwrap(), *payload);
+        assert!(
+            peak_conns.load(Ordering::SeqCst) <= 8,
+            "peak concurrent connections exceeded 8: {}",
+            peak_conns.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            final_item.segments.len(),
+            8,
+            "healthy tail (< 2 MiB / < 2s ETA) should not split into extra tail segments"
+        );
+        assert_eq!(
+            multi_req_count.load(Ordering::SeqCst),
+            8,
+            "expected exactly 8 ranged requests without tail connection churn"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn resume_with_16_segments_caps_concurrent_connections_at_max() {
+        let total_len: usize = 4 * 1024 * 1024;
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..total_len)
+                .map(|i| ((i.wrapping_mul(41) + 9) & 0xff) as u8)
+                .collect(),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let multi_req_count = Arc::new(AtomicUsize::new(0));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let peak_conns = Arc::new(AtomicUsize::new(0));
+
+        let payload_srv = Arc::clone(&payload);
+        let multi_srv = Arc::clone(&multi_req_count);
+        let active_srv = Arc::clone(&active_conns);
+        let peak_srv = Arc::clone(&peak_conns);
+        let srv = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(conn) => conn,
+                    Err(_) => break,
+                };
+                let data = Arc::clone(&payload_srv);
+                let multi = Arc::clone(&multi_srv);
+                let active = Arc::clone(&active_srv);
+                let peak = Arc::clone(&peak_srv);
+                tokio::spawn(async move {
+                    let _ = stream.set_nodelay(true);
+                    let Some(req) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    let total = data.len();
+                    let Some((start, end)) = parse_range_header(&req, total) else {
+                        return;
+                    };
+                    let len = end - start + 1;
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    );
+                    if len == 1 {
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&data[start..=end]).await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+
+                    multi.fetch_add(1, Ordering::SeqCst);
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+
+                    if stream.write_all(head.as_bytes()).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let _ = stream.write_all(&data[start..=end]).await;
+                        let _ = stream.flush().await;
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let dir = super::scratch("mdm_resume16_cap4");
+        let save_path = dir.join("resume16.bin");
+        {
+            let f = std::fs::File::create(&save_path).unwrap();
+            f.set_len(total_len as u64).unwrap();
+        }
+        let mut item = DownloadItem::new(&format!("http://127.0.0.1:{port}/resume16.bin"));
+        item.save_path = save_path.to_string_lossy().into_owned();
+        item.max_connections = 4;
+        item.total_bytes = total_len as i64;
+        item.supports_range = true;
+        let slice = (total_len / 16) as i64;
+        for i in 0..16 {
+            let s = i as i64 * slice;
+            let e = if i == 15 {
+                total_len as i64 - 1
+            } else {
+                (i as i64 + 1) * slice - 1
+            };
+            let mut seg = SegmentState::new(i as i32 + 1, s, e);
+            seg.status = status::PAUSED.into();
+            item.segments.push(seg);
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_ctl_tx, ctl_rx) = tokio::sync::watch::channel(false);
+        let final_item = DownloadRunner::new(item, dir, tx).run(ctl_rx).await;
+
+        assert_eq!(
+            final_item.status,
+            status::COMPLETED,
+            "err={:?}",
+            final_item.error_message
+        );
+        assert_eq!(std::fs::read(&final_item.save_path).unwrap(), *payload);
+        let peak = peak_conns.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&peak),
+            "16-segment resume concurrency must stay in 2..=4, observed {peak}"
+        );
+        assert_eq!(final_item.segments.len(), 16);
+        assert_eq!(multi_req_count.load(Ordering::SeqCst), 16);
+
+        srv.abort();
+    }
 }
 
 mod completion_100_regression_tests {

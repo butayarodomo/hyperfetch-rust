@@ -62,8 +62,15 @@ const WRITE_FLUSH_EVERY: Duration = Duration::from_millis(350);
 const MAX_PENDING_WRITE_BYTES: u64 = 16 * 1024 * 1024;
 /// Ambang waktu menunggu disk (>= 50 ms) agar shedding koneksi lambat tidak keliru menuduh jaringan.
 const DISK_HELD_THRESHOLD: Duration = Duration::from_millis(50);
-/// Sisa segmen minimum saat tail work stealing ketika pemecahan 256 KiB sudah habis.
-const TAIL_MIN_SPLIT_BYTES: i64 = 64 * 1024;
+/// Minimum remaining bytes before splitting an actively streaming/connecting segment
+/// so healthy tails are not torn down mid-body near completion (each half stays >= 1 MiB).
+const ACTIVE_SPLIT_MIN_REMAINING_BYTES: i64 = 2 * 1024 * 1024;
+/// Minimum remaining ETA (seconds) before splitting an active `Receiving` connection.
+const ACTIVE_SPLIT_MIN_ETA_SECS: f64 = 2.0;
+/// Grace period after entering `Receiving` before splitting while `speed_bps` is not yet sampled.
+const ACTIVE_SPLIT_STARTUP_GRACE: Duration = Duration::from_secs(1);
+/// Grace period after entering `Connecting` so healthy handshakes are not split mid-TTFB.
+const CONNECTING_SPLIT_GRACE: Duration = Duration::from_secs(2);
 /// Timeout idle chunk tengah stream pada jalur multi-koneksi sebelum dianggap stall (detik).
 const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Timeout TTFB header per koneksi pada jalur multi-koneksi (detik).
@@ -2175,6 +2182,7 @@ enum SegAttempt {
 struct SegmentedPlan {
     segments: Vec<SegmentState>,
     claims: Vec<i64>,
+    status_since: Vec<Instant>,
 }
 
 /// State bersama antar worker segmen (pengganti `_segLock` + field `_activeWorkers`,
@@ -2273,27 +2281,84 @@ fn restart_as_single_stream(item: &mut DownloadItem, storage: &StorageManager) {
     storage.save_item_meta(item);
 }
 
-/// Curi segmen baru (`segments.len() - 1`) dengan membelah sisa terbesar: utamakan
-/// ambang standar `MIN_SPLIT_BYTES`, lalu `TAIL_MIN_SPLIT_BYTES` jika tinggal ekor file.
+/// Evaluates whether an active or connecting segment may be split during work stealing.
+/// Waiting segments can always split down to `2 * MIN_SPLIT_BYTES` (512 KiB), while
+/// live `Receiving` / `Connecting` tails are protected from connection churn when they
+/// have < 2 MiB remaining or < 2s ETA on an already-open socket.
+fn can_split_segment_for_steal(
+    seg: &SegmentState,
+    remaining: i64,
+    status_age: Duration,
+) -> bool {
+    match seg.status.as_str() {
+        status::WAITING => remaining >= plan::MIN_SPLIT_BYTES * 2,
+        status::CONNECTING => {
+            remaining >= ACTIVE_SPLIT_MIN_REMAINING_BYTES && status_age >= CONNECTING_SPLIT_GRACE
+        }
+        status::RECEIVING => {
+            if remaining < ACTIVE_SPLIT_MIN_REMAINING_BYTES {
+                return false;
+            }
+            if seg.speed_bps > 0.0 {
+                (remaining as f64 / seg.speed_bps) >= ACTIVE_SPLIT_MIN_ETA_SECS
+            } else {
+                status_age >= ACTIVE_SPLIT_STARTUP_GRACE
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Claim an already-queued `Waiting` segment first (matching C# `TryClaimNextPendingSegment`),
+/// or split the largest eligible segment into `segments.len() - 1` without churning
+/// healthy near-completion connections or exceeding `2 * effective` segments.
 fn steal_next_segment(shared: &Arc<SegmentedShared>) -> Option<usize> {
+    let effective = shared.effective.load(Ordering::SeqCst).max(1);
+    if shared.active_workers.load(Ordering::SeqCst) > effective {
+        return None;
+    }
+    let max_segments = effective.saturating_mul(2).clamp(2, plan::MAX_SEGMENTS);
+    let now = Instant::now();
+
     let mut p = shared.plan.lock().unwrap();
-    let plan_ref = &mut *p;
-    let split = plan::split_largest_remaining_with_claims(
-        &mut plan_ref.segments,
-        Some(&mut plan_ref.claims),
-        plan::MIN_SPLIT_BYTES,
-    )
-    .or_else(|| {
-        plan::split_largest_remaining_with_claims(
-            &mut plan_ref.segments,
-            Some(&mut plan_ref.claims),
-            TAIL_MIN_SPLIT_BYTES,
-        )
-    })?;
-    let _ = split;
-    let new_idx = p.segments.len().checked_sub(1)?;
-    p.segments[new_idx].status = status::WAITING.into();
-    Some(new_idx)
+    for i in 0..p.segments.len() {
+        let s = &mut p.segments[i];
+        if s.status == status::WAITING && !s.is_complete() {
+            s.status = status::CONNECTING.into();
+            p.status_since[i] = now;
+            return Some(i);
+        }
+    }
+
+    if p.segments.len() >= max_segments {
+        return None;
+    }
+
+    let mut largest: Option<(usize, i64, i64)> = None;
+    for (i, s) in p.segments.iter().enumerate() {
+        let floor = s.current_byte.max(p.claims[i]);
+        let rem = s.end_byte - floor + 1;
+        let age = now.saturating_duration_since(p.status_since[i]);
+        if !can_split_segment_for_steal(s, rem, age) {
+            continue;
+        }
+        if rem > largest.map_or(0, |(_, _, r)| r) {
+            largest = Some((i, floor, rem));
+        }
+    }
+
+    let (idx, floor, max_rem) = largest?;
+    let mid = floor + max_rem / 2;
+    let old_end = p.segments[idx].end_byte;
+    p.segments[idx].end_byte = mid - 1;
+
+    let new_id = p.segments.len() as i32 + 1;
+    let mut new_seg = SegmentState::new(new_id, mid, old_end);
+    new_seg.status = status::CONNECTING.into();
+    p.segments.push(new_seg);
+    p.claims.push(mid);
+    p.status_since.push(now);
+    Some(p.segments.len() - 1)
 }
 
 /// Jalankan rencana segmen saat ini dengan satu worker per koneksi, work stealing
@@ -2308,11 +2373,14 @@ async fn run_segmented(
     let effective = effective_connections(item.max_connections);
     let (stop_tx, stop_rx) = watch::channel(false);
     let taken_segments = std::mem::take(&mut item.segments);
+    let now = Instant::now();
     let initial_claims: Vec<i64> = taken_segments.iter().map(|s| s.current_byte).collect();
+    let initial_status_since: Vec<Instant> = vec![now; taken_segments.len()];
     let shared = Arc::new(SegmentedShared {
         plan: Mutex::new(SegmentedPlan {
             segments: taken_segments,
             claims: initial_claims,
+            status_since: initial_status_since,
         }),
         held_bytes: Arc::new(AtomicU64::new(0)),
         best_conn_speed: AtomicU64::new(0),
@@ -2420,6 +2488,14 @@ async fn run_segmented(
 
     let mut set: JoinSet<Result<(), String>> = JoinSet::new();
     for idx in initial_pending {
+        if shared.active_workers.load(Ordering::SeqCst) >= effective || *stop_rx.borrow() {
+            break;
+        }
+        {
+            let mut p = shared.plan.lock().unwrap();
+            p.segments[idx].status = status::CONNECTING.into();
+            p.status_since[idx] = Instant::now();
+        }
         spawn_worker(
             &mut set,
             client.clone(),
@@ -2501,10 +2577,16 @@ async fn run_segmented(
         };
         let mut spawned = 0usize;
         for idx in pending {
-            if spawned >= cur_effective {
+            if spawned >= cur_effective
+                || shared.active_workers.load(Ordering::SeqCst) >= cur_effective
+            {
                 break;
             }
-            shared.plan.lock().unwrap().segments[idx].status = status::WAITING.into();
+            {
+                let mut p = shared.plan.lock().unwrap();
+                p.segments[idx].status = status::CONNECTING.into();
+                p.status_since[idx] = Instant::now();
+            }
             spawn_worker(
                 &mut set,
                 client.clone(),
@@ -2633,6 +2715,9 @@ async fn download_segment(
                 }
             };
             p.claims[seg_idx] = cur;
+            if !done {
+                p.status_since[seg_idx] = Instant::now();
+            }
             if done {
                 return Ok(());
             }
@@ -2664,6 +2749,7 @@ async fn download_segment(
                 {
                     let mut p = shared.plan.lock().unwrap();
                     p.segments[seg_idx].status = status::CONNECTING.into();
+                    p.status_since[seg_idx] = Instant::now();
                 }
                 continue;
             }
@@ -2742,6 +2828,7 @@ async fn download_segment(
             {
                 let mut p = shared.plan.lock().unwrap();
                 p.segments[seg_idx].status = status::CONNECTING.into();
+                p.status_since[seg_idx] = Instant::now();
             }
             sleep_cancellable(150, stop).await;
             continue;
@@ -2768,6 +2855,7 @@ async fn download_segment(
         {
             let mut p = shared.plan.lock().unwrap();
             p.segments[seg_idx].status = status::CONNECTING.into();
+            p.status_since[seg_idx] = Instant::now();
         }
         let ms = (300u64 * retries as u64).min(1500);
         sleep_cancellable(ms, stop).await;
@@ -2897,6 +2985,7 @@ async fn attempt_segment(
     {
         let mut p = shared.plan.lock().unwrap();
         p.segments[seg_idx].status = status::RECEIVING.into();
+        p.status_since[seg_idx] = Instant::now();
     }
 
     let mut writer = BufferedFileWriter::new(
