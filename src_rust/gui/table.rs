@@ -15,7 +15,7 @@ use crate::models::{status, DownloadItem};
 
 use super::{icons, theme, viewmodel, widgets};
 
-/// Kolom tabel `(nama, lebar_px)` ABDM-style (`COLUMNS[3]` = Progress, `COLUMNS[6]` = Parts).
+/// Kolom tabel `(nama, lebar_px)` (`COLUMNS[3]` = Progress, `COLUMNS[6]` = Parts).
 pub const COLUMNS: [(&str, f32); 8] = [
     ("Name", 262.0),
     ("Size", 112.0),
@@ -31,10 +31,10 @@ pub const COLUMNS: [(&str, f32); 8] = [
 /// melampaui tinggi tampak — paritas `CustomControls.cs:723` (`ClientSize.Width - 12`).
 pub const SCROLLBAR_RESERVE: f32 = 12.0;
 
-/// Tinggi baris header pil tabel gaya ABDM (px).
+/// Tinggi baris header pil tabel (px).
 pub const HEADER_HEIGHT: f32 = 34.0;
 
-/// Tinggi satu baris data 2-baris + progress bar gaya ABDM (px).
+/// Tinggi satu baris data 2-baris + progress bar (px).
 pub const ROW_HEIGHT: f32 = 44.0;
 
 /// Indeks kolom Progress (`DarkTheme.ConfigureDarkListView(_lvDownloads, 3)`).
@@ -202,7 +202,7 @@ pub fn draw_table(
     let widths = rendered_column_widths(ui.available_width(), has_scrollbar);
     let total_width: f32 = widths.iter().sum();
 
-    // ---- Header Pil ABDM ----
+    // ---- Header Pil ----
     let (header_rect, _) = ui.allocate_exact_size(vec2(total_width, HEADER_HEIGHT), egui::Sense::hover());
     let header_pill = header_rect.shrink2(vec2(0.0, 2.0));
     ui.painter().rect_filled(header_pill, 8.0, p.bg_header);
@@ -217,7 +217,7 @@ pub fn draw_table(
     for (i, (name, _)) in COLUMNS.iter().enumerate() {
         let cell_rect = Rect::from_min_size(Pos2::new(x, header_pill.min.y), vec2(widths[i], header_pill.height()));
         let text_x = if i == 0 {
-            // Checkbox outline di kolom pertama header (gaya ABDM).
+            // Checkbox outline di kolom pertama header.
             let cb = Rect::from_center_size(Pos2::new(x + 15.0, header_pill.center().y), vec2(12.0, 12.0));
             ui.painter().rect_stroke(
                 cb,

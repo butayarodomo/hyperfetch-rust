@@ -159,7 +159,7 @@ pub fn text_field(ui: &mut egui::Ui, p: &theme::Palette, hint: &str, text: &mut 
         });
 }
 
-/// Pil meteran progres dengan gradien horizontal (ABDM cyan -> purple saat aktif, atau
+/// Pil meteran progres dengan gradien horizontal (cyan -> purple saat aktif, atau
 /// warna solid saat completed/paused).
 pub fn gradient_meter(
     painter: &egui::Painter,
@@ -189,7 +189,7 @@ pub fn gradient_meter(
     }
 }
 
-/// Pil pencarian header gaya ABDM (`Search in the List` + ikon kaca pembesar di kiri).
+/// Pil pencarian header (`Search in the List` + ikon kaca pembesar di kiri).
 pub fn search_pill(ui: &mut egui::Ui, p: &theme::Palette, hint: &str, text: &mut String, width: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
     let painter = ui.painter();
@@ -223,7 +223,7 @@ pub fn search_pill(ui: &mut egui::Ui, p: &theme::Palette, hint: &str, text: &mut
     });
 }
 
-/// Tombol utama `Add URL` bergaya pil ABDM: ikon tautan di kiri, label teks, dan badge
+/// Tombol utama `Add URL` berbentuk pil: ikon tautan di kiri, label teks, dan badge
 /// gradien cyan -> purple dengan ikon cloud-download putih di sisi kanan.
 pub fn add_url_pill_button(ui: &mut egui::Ui, p: &theme::Palette, label: &str) -> Response {
     let desired = vec2(128.0, 38.0);
@@ -270,7 +270,7 @@ pub fn add_url_pill_button(ui: &mut egui::Ui, p: &theme::Palette, label: &str) -
     resp
 }
 
-/// Tombol toolbar kompak ABDM (ikon di atas label teks kecil, tanpa kotak solid saat diam).
+/// Tombol toolbar kompak (ikon di atas label teks kecil, tanpa kotak solid saat diam).
 pub fn icon_toolbar_button(
     ui: &mut egui::Ui,
     p: &theme::Palette,
@@ -334,7 +334,7 @@ pub fn toolbar_divider(ui: &mut egui::Ui, p: &theme::Palette) {
     );
 }
 
-/// Bilah peta segmen byte langsung di footer gaya ABDM (`SegmentVisualizerPanel`).
+/// Bilah peta segmen byte langsung di footer (`SegmentVisualizerPanel`).
 pub fn segment_strip(painter: &egui::Painter, rect: Rect, p: &theme::Palette, item: Option<&DownloadItem>) {
     let radius = (rect.height() * 0.5).min(6.0);
     painter.rect_filled(rect, radius, p.bg_elevated);
@@ -403,7 +403,7 @@ pub fn segment_strip(painter: &egui::Painter, rect: Rect, p: &theme::Palette, it
             };
             painter.rect_filled(fill, 2.0, col);
 
-            // Ujung aktif sedang menerima byte -> tip lime/amber seperti ABDM.
+            // Ujung aktif sedang menerima byte -> tip lime/amber.
             if running && !seg_done && fw > 5.0 {
                 let tip = Rect::from_min_max(
                     Pos2::new((x0 + fw - 4.0).max(x0), inner.min.y),
@@ -422,7 +422,7 @@ pub fn segment_strip(painter: &egui::Painter, rect: Rect, p: &theme::Palette, it
     }
 }
 
-/// Tombol aksi berbentuk pil ABDM dengan ikon vektor opsional di kiri.
+/// Tombol aksi berbentuk pil dengan ikon vektor opsional di kiri.
 pub fn action_pill_button(
     ui: &mut egui::Ui,
     p: &theme::Palette,
@@ -495,7 +495,7 @@ pub fn action_pill_button(
     }
 }
 
-/// Pil lencana kecil (kategori, status resume, latency) bergaya ABDM.
+/// Pil lencana kecil (kategori, status resume, latency).
 pub fn badge_pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
     egui::Frame::new()
         .fill(bg)

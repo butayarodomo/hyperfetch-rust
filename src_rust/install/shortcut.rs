@@ -30,10 +30,10 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Programs, KF_FLAG_DEFAULT, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SLGP_RAWPATH,
 };
 
-/// Deskripsi shortcut aplikasi — persis `SetupProgram.cs:206,216`.
-pub const APP_DESC: &str = "HyperFetch Multi-Segment Download Manager";
-/// Deskripsi shortcut uninstaller — persis `SetupProgram.cs:219`.
-pub const UNINSTALL_DESC: &str = "Uninstall HyperFetch";
+/// Deskripsi shortcut aplikasi.
+pub const APP_DESC: &str = "Hyperfetch Multi-Segment Download Manager";
+/// Deskripsi shortcut uninstaller.
+pub const UNINSTALL_DESC: &str = "Uninstall Hyperfetch";
 
 /// Ukuran buffer lebar untuk membaca kembali properti `.lnk` (long-path aman).
 const WIDE_BUF: usize = 32768;
@@ -176,18 +176,18 @@ pub fn notify_shell_icon_refresh() {
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
 
-/// Path shortcut Desktop — `Desktop\HyperFetch.lnk` (paritas `SetupProgram.cs:205`).
+/// Path shortcut Desktop — `Desktop\Hyperfetch.lnk`.
 pub fn desktop_lnk() -> PathBuf {
     let base =
         known_folder(&FOLDERID_Desktop).or_else(|| env_dir("USERPROFILE").map(|p| p.join("Desktop")));
     match base {
-        Some(dir) => dir.join("HyperFetch.lnk"),
-        None => PathBuf::from("HyperFetch.lnk"),
+        Some(dir) => dir.join("Hyperfetch.lnk"),
+        None => PathBuf::from("Hyperfetch.lnk"),
     }
 }
 
-/// Direktori shortcut Start Menu — `...\Start Menu\Programs\HyperFetch`
-/// (paritas `SetupProgram.cs:212`). `HyperFetch.lnk` + `Uninstall HyperFetch.lnk` ditulis ke sini.
+/// Direktori shortcut Start Menu — `...\Start Menu\Programs\Hyperfetch`.
+/// `Hyperfetch.lnk` + `Uninstall Hyperfetch.lnk` ditulis ke sini.
 pub fn start_menu_dir() -> PathBuf {
     let base = known_folder(&FOLDERID_Programs).or_else(|| {
         env_dir("APPDATA").map(|p| {
@@ -198,8 +198,8 @@ pub fn start_menu_dir() -> PathBuf {
         })
     });
     match base {
-        Some(dir) => dir.join("HyperFetch"),
-        None => PathBuf::from("HyperFetch"),
+        Some(dir) => dir.join("Hyperfetch"),
+        None => PathBuf::from("Hyperfetch"),
     }
 }
 

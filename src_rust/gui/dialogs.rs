@@ -228,7 +228,7 @@ fn action_button(
     .clicked()
 }
 
-/// Isi form popup konfirmasi "New Download" ABDM ketika Chrome / native host menangkap URL.
+/// Isi form popup konfirmasi "New Download" ketika Chrome / native host menangkap URL.
 #[derive(Debug, Clone)]
 pub struct CaptureConfirmForm {
     pub request: CaptureRequest,
@@ -285,7 +285,7 @@ pub enum CaptureConfirmAction {
     Cancel,
 }
 
-/// Gambar popup konfirmasi capture gaya AB Download Manager ("New Download").
+/// Gambar popup konfirmasi capture ("New Download").
 pub fn draw_capture_confirm(
     ui: &mut egui::Ui,
     p: &theme::Palette,

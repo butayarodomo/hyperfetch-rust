@@ -323,7 +323,7 @@ async fn test4_dashboard_over_bridge_has_theme_tokens() {
             "{path}: dashboard terlalu pendek: {} byte",
             body.len()
         );
-        for token in ["HyperFetch Accelerator", "#0d0e10", "data-theme=\"light\""] {
+        for token in ["Hyperfetch Accelerator", "#0d0e10", "data-theme=\"light\""] {
             assert!(
                 body.contains(token),
                 "{path}: dashboard kehilangan token {token} ({} byte)",

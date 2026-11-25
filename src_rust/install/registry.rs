@@ -65,9 +65,9 @@ pub fn register_uninstaller(
     let display_icon = win_string(&install_dir.join(MAIN_EXE_NAME));
     let uninstall_string = format!("\"{}\" --uninstall", win_string(uninstaller));
 
-    key.set_value("DisplayName", &"HyperFetch Download Accelerator".to_string())?;
+    key.set_value("DisplayName", &"Hyperfetch Download Accelerator".to_string())?;
     key.set_value("DisplayVersion", &version.to_string())?;
-    key.set_value("Publisher", &"HyperFetch".to_string())?;
+    key.set_value("Publisher", &"Hyperfetch".to_string())?;
     key.set_value("InstallLocation", &install_location)?;
     key.set_value("DisplayIcon", &display_icon)?;
     key.set_value("UninstallString", &uninstall_string)?;

@@ -31,7 +31,7 @@ const RC_SCRIPT: &str = "hyperfetch.rc";
 /// Berkas ikon di root paket. Sumbernya `setup --gen-icon` (logomark deterministik
 /// `gui::icon`); berkas ini di-commit supaya build menghasilkan exe ber-ikon tanpa langkah
 /// manual, tetapi build TIDAK gagal bila ia hilang (cukup `cargo:warning=` + tanpa ikon).
-const ICON_FILE: &str = "HyperFetch.ico";
+const ICON_FILE: &str = "Hyperfetch.ico";
 
 /// Tanamkan ikon PE ke biner Windows (target `*-windows-gnu`) lewat `windres` MinGW.
 ///

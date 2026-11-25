@@ -15,8 +15,8 @@
 use crate::format::format_speed;
 
 /// Nama yang dipakai bila pemanggil tidak memberi nama aplikasi (C# `ClampTrayText`
-/// mengembalikan `"HyperFetch"` untuk teks kosong, `src/MainForm.cs:607`).
-pub const DEFAULT_APP_NAME: &str = "HyperFetch";
+/// mengembalikan `"Hyperfetch"` untuk teks kosong).
+pub const DEFAULT_APP_NAME: &str = "Hyperfetch";
 
 /// Batas panjang tooltip tray. C#: `text.Length > 63 ? text.Substring(0, 63) : text`
 /// (`src/MainForm.cs:608`). Batas 64 karakter berasal dari `NOTIFYICONDATA.szTip`; C# memakai
@@ -81,7 +81,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     vec![
         MenuEntry::Item {
             id: 1,
-            label: "Open HyperFetch".to_string(),
+            label: "Open Hyperfetch".to_string(),
         },
         MenuEntry::Item {
             id: 2,
@@ -103,7 +103,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         MenuEntry::Separator,
         MenuEntry::Item {
             id: 6,
-            label: "Exit HyperFetch".to_string(),
+            label: "Exit Hyperfetch".to_string(),
         },
     ]
 }

@@ -424,7 +424,7 @@ fn rasterize(
 ) -> Result<Vec<u8>, String> {
     let FullOutput {
         shapes,
-        textures_delta,
+        mut textures_delta,
         pixels_per_point,
         ..
     } = output;
@@ -474,6 +474,7 @@ fn rasterize(
     for id in &textures_delta.free {
         textures.remove(id);
     }
+    textures_delta.clear();
 
     let fw = w as usize;
     let fh = h as usize;

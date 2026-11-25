@@ -1,14 +1,14 @@
-// Script resource Windows untuk ikon PE biner HyperFetch (Tahap D, Task 6).
+// Script resource Windows untuk ikon PE biner Hyperfetch (Tahap D, Task 6).
 //
 // Dikompilasi `build.rs` lewat `windres` MinGW (target *-windows-gnu) dan objeknya
-// ditautkan ke biner `hyperfetch.exe` / `setup.exe`. Berkas ikon (`HyperFetch.ico`)
+// ditautkan ke biner `hyperfetch.exe` / `setup.exe`. Berkas ikon (`Hyperfetch.ico`)
 // dicari relatif terhadap root paket — `build.rs` meneruskan `-I <root>` ke windres,
 // sehingga resource ini menemukannya tanpa path mesin yang di-hardcode.
 //
-// Paritas C#: `build.bat` memakai `csc /win32icon:HyperFetch.ico`, yang menanamkan
+// Paritas C#: `build.bat` memakai `csc /win32icon:Hyperfetch.ico`, yang menanamkan
 // grup ikon PE dengan id numerik terendah (1). `IDI_ICON1` = 1 (bukan identifier
 // bawaan; `#define` ini wajib supaya id-nya bilangan bulat — bila identifier dibiarkan
 // tak terdefinisi, windres memperlakukannya sebagai nama string dan Explorer tidak
 // menemukan grup ikonnya).
 #define IDI_ICON1 1
-IDI_ICON1 ICON "HyperFetch.ico"
+IDI_ICON1 ICON "Hyperfetch.ico"

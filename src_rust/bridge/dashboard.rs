@@ -1,11 +1,11 @@
-//! Dashboard Web HyperFetch (ABDM-style layout) untuk antarmuka HTTP lokal `hf_host`
+//! Dashboard Web Hyperfetch untuk antarmuka HTTP lokal `hf_host`
 //! (`/`, `/dashboard`).
 //!
 //! Menggunakan token tema (`#0d0e10`, `data-theme="light"`, `btnTheme`, `themeToggle`,
 //! `toggleWebTheme`, `selSpeed`, `/api/downloads`, `/api/action`) agar kompatibel penuh
 //! dengan tes integrasi `tests_rust/bridge.rs` dan klien bridge.
 
-/// Template HTML/CSS/JS dashboard web bertema gelap/terang dengan tata letak gaya ABDM
+/// Template HTML/CSS/JS dashboard web bertema gelap/terang
 /// (bilah atas + pencarian kanan, sidebar kategori & hitungan, toolbar aksi, tabel baris
 /// 2-lajur + bar gradien, dan bar peta segmen bawah).
 pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
@@ -13,7 +13,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>HyperFetch Accelerator - Dashboard</title>
+<title>Hyperfetch Accelerator - Dashboard</title>
 <style>
   :root {
     --bg-canvas: #0d0e10;
@@ -68,7 +68,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     height: 100vh;
     width: 100vw;
   }
-  /* Top Header Bar (ABDM style) */
+  /* Top Header Bar */
   .topbar {
     height: 50px;
     flex: 0 0 50px;
@@ -455,7 +455,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
           </linearGradient>
         </defs>
       </svg>
-      <span>HyperFetch Accelerator</span>
+      <span>Hyperfetch Accelerator</span>
     </div>
     <div class="top-right">
       <label class="search-pill">

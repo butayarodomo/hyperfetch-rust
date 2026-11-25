@@ -2,7 +2,7 @@
 //! `Uninstall_HyperFetch.exe`).
 //!
 //! - Ketika dijalankan tanpa argumen (double-click Explorer/Start Menu) atau `--uninstall`
-//!   tanpa `--silent` (Apps & Features Windows), membuka **GUI Setup Wizard gaya ABDM**
+//!   tanpa `--silent` (Apps & Features Windows), membuka **GUI Setup Wizard**
 //!   tanpa memunculkan jendela terminal konsol.
 //! - Semua flag CLI (`--silent`, `/S`, `--uninstall --silent`, `--pack-payload <zip>`,
 //!   `--gen-icon`, `--capture-preview <berkas>`, `--help`) tetap berjalan headless persis.
@@ -31,8 +31,8 @@ impl eframe::App for SetupRunner {
 
 fn run_gui_wizard(mode: WizardMode) -> i32 {
     let title = match mode {
-        WizardMode::Install => "HyperFetch Setup",
-        WizardMode::Uninstall(_) => "HyperFetch Uninstaller",
+        WizardMode::Install => "Hyperfetch Setup",
+        WizardMode::Uninstall(_) => "Hyperfetch Uninstaller",
     };
     let (rgba, width, height) = icon::app_icon_rgba(64);
     let app_icon = egui::IconData {
@@ -61,14 +61,14 @@ fn run_gui_wizard(mode: WizardMode) -> i32 {
             Ok(Box::new(SetupRunner { wizard }))
         }),
     ) {
-        eprintln!("HyperFetch setup GUI gagal: {err}");
+        eprintln!("Hyperfetch setup GUI gagal: {err}");
         return setup::EXIT_FATAL;
     }
     0
 }
 
 fn main() {
-    platform::install_crash_hook("HyperFetch Setup");
+    platform::install_crash_hook("Hyperfetch Setup");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let exe_name = std::env::current_exe()
         .ok()

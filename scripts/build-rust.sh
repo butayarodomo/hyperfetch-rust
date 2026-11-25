@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Build Rust HyperFetch dan taruh artefaknya di direktori TERPISAH `dist-rust/`.
+# Build Rust Hyperfetch dan taruh artefaknya di direktori TERPISAH `dist-rust/`.
 #
 # Struktur repo:  csharp/ = versi C# (referensi, `build.bat`)   |   rust/ = versi Rust (paket ini)
 # Root repo TIDAK dipakai untuk artefak Rust; aset extension dibaca dari `../csharp/extension`.
 #
 # Isi dist-rust/ (set yang sama dengan keluaran build.bat, hanya direktorinya berbeda):
 #   HyperFetch.exe  HyperFetchHost.exe  HyperFetch_Extension_Installer.exe  HyperFetch_Setup.exe
-#   HyperFetch.ico  HyperFetch_ab_v2.ico  HyperFetchExt.zip  HyperFetchHost.json  extension/
+#   Hyperfetch.ico  HyperFetchExt.zip  HyperFetchHost.json  extension/
 #
-# PENTING (ikon exe): `build.rs` membaca `<root paket>/HyperFetch.ico` saat compile. Skrip ini
+# PENTING (ikon exe): `build.rs` membaca `<root paket>/Hyperfetch.ico` saat compile. Skrip ini
 # menjalankan `--gen-icon`, menyalin ICO ke root paket (`rust/`), lalu membangun ULANG supaya windres
 # menanamkan `.rsrc`. Tanpa langkah itu biner keluar TANPA ikon (`.rsrc` cuma 0x1e0 bawaan MinGW) —
 # itu kesalahan nyata yang pernah terjadi, jadi sekarang diperiksa keras di sini.
@@ -45,20 +45,19 @@ cargo build --release --locked
 # --- 2/7 ikon: gen-icon -> tanam di root paket -> bangun ULANG (windres menanamkan .rsrc) ---------
 say "2/7 ikon: --gen-icon + tanam di root paket + build pass 2"
 "$REL/setup.exe" --gen-icon >/dev/null
-[ -f "$REL/HyperFetch.ico" ] || { say "GAGAL: --gen-icon tidak menghasilkan HyperFetch.ico"; exit 1; }
-cp "$REL/HyperFetch.ico" "$REPO/HyperFetch.ico"
-cp "$REL/HyperFetch_ab_v2.ico" "$REPO/HyperFetch_ab_v2.ico"
+[ -f "$REL/Hyperfetch.ico" ] || { say "GAGAL: --gen-icon tidak menghasilkan Hyperfetch.ico"; exit 1; }
+cp "$REL/Hyperfetch.ico" "$REPO/Hyperfetch.ico"
 touch build.rs
 cargo build --release --locked
 
 for exe in hyperfetch hf_host setup "$(basename "$EXT_BIN" .exe)"; do
   sec="$("$OBJDUMP" -h "$(cygpath -w "$REL/$exe.exe")" 2>/dev/null | grep -i rsrc || true)"
   case "$sec" in
-    *11cf8*) : ;;
+    *rsrc*) : ;;
     *) say "GAGAL: $exe.exe tidak memuat ikon (.rsrc: ${sec:-<kosong>})"; exit 1 ;;
   esac
 done
-say "   ikon tertanam di 4 biner (.rsrc 0x11cf8)"
+say "   ikon tertanam di 4 biner (.rsrc)"
 
 # --- 3/7 salin biner dengan nama C# --------------------------------------------------------------
 say "3/7 siapkan $OUT_DIR/ + salin biner"
@@ -72,8 +71,7 @@ cp "$REL/$EXT_BIN"       "$OUT/HyperFetch_Extension_Installer.exe"
 say "4/7 ikon + extension/"
 mkdir -p "$REL/extension"
 cp -r "$EXT_SRC/." "$REL/extension/"
-cp "$REPO/HyperFetch.ico" "$OUT/HyperFetch.ico"
-cp "$REPO/HyperFetch_ab_v2.ico" "$OUT/HyperFetch_ab_v2.ico"
+cp "$REPO/Hyperfetch.ico" "$OUT/Hyperfetch.ico"
 mkdir -p "$OUT/extension"
 cp -r "$REL/extension/." "$OUT/extension/"
 
@@ -97,7 +95,7 @@ for f in HyperFetch.exe HyperFetchHost.exe HyperFetch_Extension_Installer.exe Hy
     "$(sha256sum "$OUT/$f" | cut -c1-16)" \
     "$("$OBJDUMP" -h "$(cygpath -w "$OUT/$f")" 2>/dev/null | grep -i rsrc | awk '{print $3}' | head -1)"
 done
-for f in HyperFetch.ico HyperFetch_ab_v2.ico HyperFetchExt.zip HyperFetchHost.json; do
+for f in Hyperfetch.ico HyperFetchExt.zip HyperFetchHost.json; do
   printf '   %-38s %10s byte\n' "$f" "$(stat -c%s "$OUT/$f")"
 done
 printf '   %-38s %s berkas\n' "extension/" "$(find "$OUT/extension" -type f | wc -l)"

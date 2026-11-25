@@ -207,7 +207,7 @@ pub fn draw_task_window(ui: &mut egui::Ui, state: &mut UiState, item: &DownloadI
     let _ = draw_task_window_interactive(ui, state, item);
 }
 
-/// Gambar jendela progress/completed bergaya ABDM dan kembalikan [`TaskWindowAction`]
+/// Gambar jendela progress/completed dan kembalikan [`TaskWindowAction`]
 /// agar host app bisa menjalankan Pause/Resume, buka file/folder, atau menutup viewport.
 pub fn draw_task_window_interactive(
     ui: &mut egui::Ui,
@@ -267,7 +267,7 @@ fn header_tab_pill(
         .clicked()
 }
 
-/// Panel progress bergaya AB Download Manager: tab `Info` / `Part Info`, kartu info
+/// Panel progress: tab `Info` / `Part Info`, kartu info
 /// 2-kolom rata, pil meter gradien, bar tombol pil aksi, peta segmen & tabel segmen zebra.
 fn draw_progress_body(
     ui: &mut egui::Ui,
@@ -292,7 +292,7 @@ fn draw_progress_body(
         .corner_radius(theme::RADIUS_COMPLETED_CARD)
         .inner_margin(egui::Margin::same(0))
         .show(ui, |ui| {
-            // Strip tab atas gaya ABDM.
+            // Strip tab atas.
             egui::Frame::new()
                 .fill(p.bg_header)
                 .corner_radius(egui::CornerRadius {
@@ -545,7 +545,7 @@ fn draw_progress_body(
     action
 }
 
-/// Panel completed bergaya ABDM (`600x280`): kartu ringkasan rapi 2-kolom + pil tombol.
+/// Panel completed (`600x280`): kartu ringkasan rapi 2-kolom + pil tombol.
 fn draw_completed_body(
     ui: &mut egui::Ui,
     state: &mut UiState,
@@ -656,7 +656,7 @@ fn draw_completed_body(
     draw_action_buttons(ui, state, item, None, labels)
 }
 
-/// Baris tombol aksi pil ABDM dengan ikon vektor; aksi buka diteruskan ke `UiState::open_action`.
+/// Baris tombol aksi pil dengan ikon vektor; aksi buka diteruskan ke `UiState::open_action`.
 fn draw_action_buttons(
     ui: &mut egui::Ui,
     state: &mut UiState,

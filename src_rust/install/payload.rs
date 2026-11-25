@@ -27,12 +27,11 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 /// `hf_extinstaller` tidak pernah menyertakan `hf_payload.rs` (hanya `src_rust/bin/setup.rs`),
 /// jadi biner ini tidak bisa memuat payload — lihat test
 /// `tests_rust/setup.rs::payload_extension_installer_is_not_recursive`.
-pub const PAYLOAD_ROOT_FILES: [(&str, &str); 5] = [
+pub const PAYLOAD_ROOT_FILES: [(&str, &str); 4] = [
     ("hyperfetch.exe", "HyperFetch.exe"),
     ("hf_host.exe", "HyperFetchHost.exe"),
     ("hf_extinstaller.exe", "HyperFetch_Extension_Installer.exe"),
-    ("HyperFetch.ico", "HyperFetch.ico"),
-    ("HyperFetch_ab_v2.ico", "HyperFetch_ab_v2.ico"),
+    ("Hyperfetch.ico", "Hyperfetch.ico"),
 ];
 
 /// Berkas pengguna yang **tidak pernah** ditimpa saat ekstraksi (case-insensitive).

@@ -1673,7 +1673,7 @@ mod extension_registrar {
         let v: serde_json::Value = serde_json::from_str(&m).expect("manifest harus JSON valid");
         assert_eq!(v["name"], NATIVE_HOST_NAME);
         assert_eq!(v["name"], "com.hyperfetch.host");
-        assert_eq!(v["description"], "HyperFetch Native Messaging Host Bridge");
+        assert_eq!(v["description"], "Hyperfetch Native Messaging Host Bridge");
         assert_eq!(v["type"], "stdio");
         let origins = v["allowed_origins"].as_array().expect("allowed_origins array");
         assert_eq!(origins.len(), 2, "tepat dua origin");
@@ -2598,7 +2598,7 @@ mod manager {
         // Snapshot status: kunci dashboard + jaminan kunci PascalCase wajib hadir.
         let snap = mgr.status_payload();
         assert_eq!(snap["ok"], serde_json::json!(true));
-        assert_eq!(snap["app"], "HyperFetch");
+        assert_eq!(snap["app"], "Hyperfetch");
         assert_eq!(snap["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(snap["port"], serde_json::json!(10015));
         assert_eq!(snap["speedLimitKbps"], serde_json::json!(0));
@@ -2987,7 +2987,7 @@ mod bridge_routes {
         assert_eq!(code, 200);
         let v: serde_json::Value = serde_json::from_str(&body).expect("payload JSON");
         assert_eq!(v["ok"], serde_json::json!(true));
-        assert_eq!(v["app"], "HyperFetch");
+        assert_eq!(v["app"], "Hyperfetch");
         assert!(v["downloads"].is_array(), "payload: {body}");
 
         let (code_status, body_status) = http_get(port, "/api/status").await;
@@ -3031,8 +3031,8 @@ mod bridge_routes {
         );
         for token in [
             "<!DOCTYPE html>",
-            "HyperFetch",
-            "HyperFetch Accelerator",
+            "Hyperfetch",
+            "Hyperfetch Accelerator",
             "#0d0e10",
             "data-theme=\"light\"",
             "btnTheme",
@@ -3054,15 +3054,15 @@ mod bridge_routes {
         h.shutdown().await;
     }
 
-    /// Dashboard web ABDM: memverifikasi layout 3-panel bergaya ABDM (sidebar kategori,
+    /// Dashboard web: memverifikasi layout 3-panel (sidebar kategori,
     /// toolbar Add URL, bilah progres gradien, footer peta segmen) sekaligus mempertahankan
     /// kontrak API dan hook tema.
     #[tokio::test]
-    async fn dashboard_has_abdm_layout_and_tokens() {
+    async fn dashboard_has_layout_and_tokens() {
         let actual = hyperfetch::bridge::dashboard::dashboard_html();
         for token in [
             "<!DOCTYPE html>",
-            "HyperFetch Accelerator",
+            "Hyperfetch Accelerator",
             "#0d0e10",
             "data-theme=\"light\"",
             "sidebar-card",
@@ -3078,7 +3078,7 @@ mod bridge_routes {
             "/api/action",
             "escHtml",
         ] {
-            assert!(actual.contains(token), "dashboard kehilangan token ABDM {token}");
+            assert!(actual.contains(token), "dashboard kehilangan token {token}");
         }
         assert!(actual.len() > 8000);
     }
@@ -3410,7 +3410,7 @@ mod bridge_routes {
         // Server benar-benar hidup: request nyata dijawab.
         let (code, body) = http_get(handle.port(), "/api/ping").await;
         assert_eq!(code, 200);
-        assert!(body.contains("\"HyperFetch\""), "body: {body}");
+        assert!(body.contains("\"Hyperfetch\""), "body: {body}");
         handle.shutdown().await;
     }
 }
@@ -4567,7 +4567,7 @@ mod gui_table {
         d
     }
 
-    /// Nama, lebar, dan urutan kolom tabel ABDM; kolom Progress = indeks 3, Time Left >= 100 px.
+    /// Nama, lebar, dan urutan kolom tabel; kolom Progress = indeks 3, Time Left >= 100 px.
     #[test]
     fn columns_match_csharp() {
         let expected: [(&str, f32); 8] = [
@@ -4581,7 +4581,7 @@ mod gui_table {
             ("Date Added", 92.0),
         ];
         assert_eq!(COLUMNS.len(), 8, "harus 8 kolom");
-        assert_eq!(COLUMNS, expected, "nama + lebar + urutan kolom ABDM");
+        assert_eq!(COLUMNS, expected, "nama + lebar + urutan kolom");
         assert_eq!(PROGRESS_COLUMN_INDEX, 3, "kolom Progress di indeks 3");
     }
 
@@ -4667,7 +4667,7 @@ mod gui_table {
         // Kolom `Name` yang mengisi: avail - reserve(4) - fixedSum(676) = 252.
         assert_eq!(w[0], avail - 4.0 - 676.0, "Name = avail - reserve - fixedSum");
         assert_eq!(w[0], 252.0, "Name = 252 pada area 932 px");
-        // Kolom lain persis lebar dasar ABDM.
+        // Kolom lain persis lebar dasar.
         assert_eq!(&w[1..], &[112.0, 102.0, 130.0, 84.0, 104.0, 52.0, 92.0]);
         // Kolom terakhir (`Date Added`) berakhir di `sum` = 928 < 932 (area tabel).
         assert_eq!(sum, 928.0, "Date Added berakhir di dalam area tabel");
@@ -4953,11 +4953,12 @@ mod gui_table_draw {
         // Slice basi: hanya item pertama yang tersedia untuk digambar.
         let stale = &items[..1];
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 draw_table(ui, theme::palette(), &mut state, stale);
             });
         });
+        out.textures_delta.clear();
 
         // Tidak panic + state tetap konsisten (tidak disentuh oleh render).
         assert_eq!(state.visible_rows().len(), 3, "state tetap 3 baris setelah gambar");
@@ -5067,12 +5068,13 @@ mod gui_table_click {
 
         // Frame 1: ukur posisi atas tabel (root ui mulai di y=0, tapi jangan diasumsikan).
         let mut render = |input: egui::RawInput| {
-            let _ = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 if top.get().is_nan() {
                     top.set(ui.cursor().min.y);
                 }
                 draw_table(ui, theme::palette(), &mut state, &items);
             });
+            out.textures_delta.clear();
         };
 
         render(raw_input(vec![], 0.0));
@@ -5470,10 +5472,11 @@ mod gui_dialogs {
         let mut add_action = AddUrlAction::Cancel;
         let mut options_action = OptionsAction::Cancel;
 
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             add_action = draw_add_url(ui, p, &mut add);
             options_action = draw_options(ui, p, &mut options);
         });
+        out.textures_delta.clear();
 
         assert_eq!(add_action, AddUrlAction::None, "frame tanpa klik = tidak ada aksi");
         assert_eq!(options_action, OptionsAction::None, "frame tanpa klik = tidak ada aksi");
@@ -5486,7 +5489,7 @@ mod gui_dialogs {
 /// + supersampling), jadi tidak butuh GPU/adapter sama sekali.
 mod gui_icon {
     use hyperfetch::gui::icon::{
-        app_icon_rgba, save_png, ICON_BACKGROUND, ICON_INK, ICON_INNER, ICON_SIZES,
+        app_icon_rgba, save_png, ICON_BACKGROUND, ICON_SIZES,
     };
     use std::path::PathBuf;
 
@@ -5532,7 +5535,7 @@ mod gui_icon {
         assert_eq!(
             ICON_SIZES,
             [16, 32, 48, 128],
-            "ICON_SIZES harus 4 ukuran persis (brief/EnsureExtensionIcons)"
+            "ICON_SIZES harus 4 ukuran persis"
         );
 
         for &size in ICON_SIZES.iter() {
@@ -5551,7 +5554,7 @@ mod gui_icon {
             for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
                 assert_eq!(
                     pixel(&buf, size, x, y)[3], 0,
-                    "piksel pojok ({x},{y}) {size}px di luar disc: alfa 0 (C# Clear(Transparent))"
+                    "piksel pojok ({x},{y}) {size}px di luar heksagon: alfa 0"
                 );
             }
 
@@ -5559,33 +5562,24 @@ mod gui_icon {
             assert_ne!(
                 [center[0], center[1], center[2]],
                 ICON_BACKGROUND,
-                "piksel tengah {size}px harus bagian mark, bukan latar"
+                "piksel tengah {size}px harus bagian monogram H, bukan latar"
             );
-            // Panah kini bergradien #FFFFFF -> #E8F0FF; tengah panah ada di t ≈ 0.65,
-            // jadi warna hampir putih (toleransi ±40 dari accent_ink #FAFBFF).
-            let is_ink = |i: usize| center[i].abs_diff(ICON_INK[i]) <= 40;
             assert!(
-                is_ink(0) && is_ink(1) && is_ink(2),
-                "piksel tengah {size}px harus isian panah terang, dapat {center:?}"
+                center[2] >= 220 && center[0] >= 150,
+                "piksel tengah {size}px harus isian terang monogram H, dapat {center:?}"
             );
 
-            // Area gelap disc dalam: brief menyebut #13141A, C# memakai `cDeep` #141721;
-            // keduanya berjarak ≤ 8/kanal, probe di (0.30S, 0.30S) tidak tersentuh cradle/panah.
-            let probe = (size as f32 * 0.30) as u32;
-            let inner = pixel(&buf, size, probe, probe);
-            assert_eq!(inner[3], 255, "disc dalam {size}px harus opaque");
+            // Area gelap di dalam heksagon (celah atas di antara kedua pilar H: x=0.50S, y=0.25S).
+            let inner = pixel(&buf, size, size / 2, (size as f32 * 0.25) as u32);
+            assert_eq!(inner[3], 255, "isi gelap heksagon {size}px harus opaque");
             for i in 0..3 {
                 assert!(
-                    inner[i].abs_diff(ICON_INNER[i]) <= 2,
-                    "disc dalam {size}px harus cDeep #141721, dapat {inner:?}"
-                );
-                assert!(
-                    inner[i].abs_diff(ICON_BACKGROUND[i]) <= 8,
-                    "disc dalam {size}px harus dekat #13141A (brief), dapat {inner:?}"
+                    inner[i].abs_diff(ICON_BACKGROUND[i]) <= 10,
+                    "isi gelap {size}px harus dekat #13141A, dapat {inner:?}"
                 );
             }
 
-            // Warna tidak lagi datar: minimal tiga warna berbeda pada piksel opaque.
+            // Warna tidak datar: minimal tiga warna berbeda pada piksel opaque.
             let distinct = buf
                 .chunks_exact(4)
                 .filter(|p| p[3] == 255)
@@ -5599,10 +5593,8 @@ mod gui_icon {
         }
     }
 
-    /// Fix round: C# `g.Clear(Color.Transparent)` + disc ber-pad (`IconFactory.cs:197-201`)
-    /// → semua piksel di luar disc (termasuk di luar ring) alfa 0, RGB 0.
     #[test]
-    fn icon_outside_disc_is_transparent() {
+    fn icon_outside_hex_is_transparent() {
         for &size in &[16u32, 128] {
             let (buf, w, h) = app_icon_rgba(size);
             assert_eq!((w, h), (size, size));
@@ -5610,7 +5602,7 @@ mod gui_icon {
                 let p = pixel(&buf, size, x, y);
                 assert_eq!(
                     p[3], 0,
-                    "pojok ({x},{y}) {size}px harus alfa 0 (di luar disc), dapat {p:?}"
+                    "pojok ({x},{y}) {size}px harus alfa 0 (di luar heksagon), dapat {p:?}"
                 );
                 assert_eq!(
                     [p[0], p[1], p[2]],
@@ -5621,107 +5613,60 @@ mod gui_icon {
         }
     }
 
-    /// Fix round: `LinearGradientBrush((pad,pad) -> (pad+side,pad+side), cCyan, cPurple)`
-    /// (`IconFactory.cs:216-222`) melintasi disc. Diagonal kiri-atas harus lebih "cyan"
-    /// (B tinggi, R rendah), kanan-bawah lebih "purple" (R tinggi). Di C# kanal B nyaris
-    /// konstan (255 -> 252), jadi arah B diuji dengan selisih kecil.
     #[test]
-    fn icon_disc_uses_gradient() {
+    fn icon_hex_border_uses_gradient() {
         let size = 128u32;
         let (buf, _, _) = app_icon_rgba(size);
-        let c = size as f32 * 0.5;
-        let d = size as f32 * 0.425; // tengah pita ring (0.367..0.461 S)
-        let off = d / 2f32.sqrt();
-        let at = |x: f32, y: f32| pixel(&buf, size, x as u32, y as u32);
-        let left = at(c - off, c - off);
-        let right = at(c + off, c + off);
-
-        let r_in = size as f32 * (0.5 - 10.0 / 256.0 - 24.0 / 256.0);
-        let r_out = size as f32 * (0.5 - 10.0 / 256.0);
-        for (name, p, sign) in [("kiri-atas", left, -1.0f32), ("kanan-bawah", right, 1.0f32)] {
-            assert_eq!(p[3], 255, "{name} harus opaque (di dalam disc), dapat {p:?}");
-            let (px, py) = (c + sign * off, c + sign * off);
-            let dist = ((px - c).powi(2) + (py - c).powi(2)).sqrt();
-            assert!(
-                dist > r_in && dist <= r_out,
-                "{name} harus di pita ring ({dist} vs {r_in}..{r_out})"
-            );
-            assert_ne!(
-                [p[0], p[1], p[2]],
-                ICON_INNER,
-                "{name} tidak boleh disc dalam (cDeep)"
-            );
-        }
-
+        let top_left = pixel(&buf, size, (77.0 / 256.0 * size as f32) as u32, (39.0 / 256.0 * size as f32) as u32);
+        let bottom_right = pixel(&buf, size, (179.0 / 256.0 * size as f32) as u32, (217.0 / 256.0 * size as f32) as u32);
+        assert_eq!(top_left[3], 255, "border kiri-atas harus opaque");
+        assert_eq!(bottom_right[3], 255, "border kanan-bawah harus opaque");
         assert!(
-            left[0] + 40 < right[0],
+            top_left[0] + 20 < bottom_right[0],
             "R harus naik ke arah ungu: kiri {} vs kanan {}",
-            left[0],
-            right[0]
+            top_left[0],
+            bottom_right[0]
         );
         assert!(
-            left[1] > right[1] + 40,
+            top_left[1] > bottom_right[1] + 20,
             "G harus turun ke arah ungu: kiri {} vs kanan {}",
-            left[1],
-            right[1]
-        );
-        assert!(
-            left[2] > right[2] && (left[2] as i32 - right[2] as i32) <= 12,
-            "B harus sedikit turun/nyaris konstan (255 -> 252 di C#): kiri {} vs kanan {}",
-            left[2],
-            right[2]
+            top_left[1],
+            bottom_right[1]
         );
     }
 
-    /// Fix round: panah C# `LinearGradientBrush((acx,topY) -> (acx,tipY), #FFFFFF, #E8F0FF)`
-    /// (`IconFactory.cs:284-290`). Kanal B konstanta 255 di C#; yang turun adalah R dan G.
     #[test]
-    fn icon_arrow_is_light_and_gradient() {
+    fn icon_h_monogram_is_light_and_gradient() {
         let size = 128u32;
         let (buf, _, _) = app_icon_rgba(size);
+        let top = pixel(&buf, size, (89.0 / 256.0 * size as f32) as u32, (74.0 / 256.0 * size as f32) as u32);
+        let bottom = pixel(&buf, size, (89.0 / 256.0 * size as f32) as u32, (180.0 / 256.0 * size as f32) as u32);
+        assert_eq!(top[3], 255, "pilar atas H opaque, dapat {top:?}");
+        assert_eq!(bottom[3], 255, "pilar bawah H opaque, dapat {bottom:?}");
         assert!(
-            buf.chunks_exact(4)
-                .any(|p| p[0] >= 220 && p[1] >= 220 && p[2] >= 220),
-            "harus ada piksel putih di panah"
-        );
-
-        let cx = size / 2;
-        let top = pixel(&buf, size, cx, 29); // y ≈ 0.23S, di dalam batang
-        let bottom = pixel(&buf, size, cx, 77); // y ≈ 0.60S, di dalam ujung segitiga
-        assert_eq!(top[3], 255, "batang panah opaque, dapat {top:?}");
-        assert_eq!(bottom[3], 255, "ujung panah opaque, dapat {bottom:?}");
-        assert!(
-            top[0] >= 250 && top[1] >= 250 && top[2] >= 250,
-            "puncak panah harus putih #FFFFFF, dapat {top:?}"
+            top[0] >= 220 && top[1] >= 220 && top[2] >= 250,
+            "puncak pilar H harus putih #FAFBFF, dapat {top:?}"
         );
         assert!(
-            top[0] > bottom[0] + 10,
-            "R bawah panah harus lebih gelap: atas {} vs bawah {}",
+            top[0] > bottom[0] + 40,
+            "R bawah pilar H harus lebih rendah (#8898FC): atas {} vs bawah {}",
             top[0],
             bottom[0]
         );
         assert!(
-            bottom[0] <= 240,
-            "ujung panah harus mendekati #E8F0FF (R 232), dapat {bottom:?}"
-        );
-        assert!(
-            top[1] > bottom[1] + 5,
-            "G bawah panah harus lebih gelap: atas {} vs bawah {}",
+            top[1] > bottom[1] + 40,
+            "G bawah pilar H harus lebih rendah (#8898FC): atas {} vs bawah {}",
             top[1],
             bottom[1]
         );
-        assert_eq!(
-            (top[2], bottom[2]),
-            (255, 255),
-            "B konstan 255 sesuai C# (#FFFFFF -> #E8F0FF)"
+        assert!(
+            bottom[2] >= 245,
+            "B bawah pilar H tetap tinggi (#8898FC), dapat {bottom:?}"
         );
     }
 
-    /// Fix round: supersampling harus berlaku untuk semua tepi (disc, ring, panah).
-    /// Bukti termurah: tepi luar disc menghasilkan alfa parsial; tepi panah menghasilkan
-    /// campuran warna putih↔gelap di dalam disc opaque.
     #[test]
-    fn icon_rings_are_aa() {
+    fn icon_edges_are_aa() {
         let size = 128u32;
         let (buf, _, _) = app_icon_rgba(size);
         let partial = buf
@@ -5730,16 +5675,7 @@ mod gui_icon {
             .count();
         assert!(
             partial > 8,
-            "tepi disc harus ter-blend (alfa parsial), dapat {partial} piksel"
-        );
-
-        let blended_on_arrow = (0..size).any(|x| {
-            let p = pixel(&buf, size, x, 40);
-            p[3] == 255 && p[0] > 80 && p[0] < 210 && p[2] > 60
-        });
-        assert!(
-            blended_on_arrow,
-            "tepi panah harus campuran putih↔gelap (bukan tepi bertangga)"
+            "tepi heksagon harus ter-blend (alfa parsial), dapat {partial} piksel"
         );
     }
 
@@ -5833,13 +5769,13 @@ mod gui_tray {
         assert_eq!(
             entry_labels(&entries),
             vec![
-                "Open HyperFetch",
+                "Open Hyperfetch",
                 "Add URL Download...",
                 "Pause All Downloads",
                 "Speed Limiter",
                 "Switch Theme (Dark / White)",
                 "<separator>",
-                "Exit HyperFetch",
+                "Exit Hyperfetch",
             ],
             "label + urutan wajib sama dengan `_trayMenu.Items` C#"
         );
@@ -5909,19 +5845,19 @@ mod gui_tray {
 
     #[test]
     fn tooltip_text_ready_active_and_clamps() {
-        assert_eq!(tooltip_text("HyperFetch", 0), "HyperFetch - Ready");
-        assert_eq!(tooltip_text("HyperFetch", 3), "HyperFetch: 3 active");
-        assert_eq!(tooltip_text("", 0), "HyperFetch - Ready", "nama kosong tetap wajar");
+        assert_eq!(tooltip_text("Hyperfetch", 0), "Hyperfetch - Ready");
+        assert_eq!(tooltip_text("Hyperfetch", 3), "Hyperfetch: 3 active");
+        assert_eq!(tooltip_text("", 0), "Hyperfetch - Ready", "nama kosong tetap wajar");
 
-        // `ClampTrayText` C# (`:605-609`): potong ke 63 karakter, string kosong -> "HyperFetch".
+        // `ClampTrayText` C# (`:605-609`): potong ke 63 karakter, string kosong -> "Hyperfetch".
         assert_eq!(TRAY_TOOLTIP_MAX_CHARS, 63);
         let many = tooltip_text(&"X".repeat(200), 12);
         assert_eq!(many.chars().count(), 63, "teks panjang wajib dipotong 63");
         assert_eq!(many, "X".repeat(63));
 
-        let long_active = tooltip_text(&format!("HyperFetch {}", "y".repeat(80)), 5);
+        let long_active = tooltip_text(&format!("Hyperfetch {}", "y".repeat(80)), 5);
         assert_eq!(long_active.chars().count(), 63);
-        assert_eq!(clamp_tray_text(""), "HyperFetch");
+        assert_eq!(clamp_tray_text(""), "Hyperfetch");
         assert_eq!(clamp_tray_text("short"), "short");
     }
 
@@ -5929,11 +5865,11 @@ mod gui_tray {
     fn tooltip_text_detailed_matches_csharp_strings() {
         // `MainForm.cs:1105-1108`.
         assert_eq!(
-            tooltip_text_detailed("HyperFetch", 0, 0.0, 10014),
-            "HyperFetch - Ready (port 10014)"
+            tooltip_text_detailed("Hyperfetch", 0, 0.0, 10014),
+            "Hyperfetch - Ready (port 10014)"
         );
-        let active = tooltip_text_detailed("HyperFetch", 2, 1_500_000.0, 10014);
-        assert_eq!(active, format!("HyperFetch: 2 active ({})", format_speed(1_500_000.0)));
+        let active = tooltip_text_detailed("Hyperfetch", 2, 1_500_000.0, 10014);
+        assert_eq!(active, format!("Hyperfetch: 2 active ({})", format_speed(1_500_000.0)));
         assert!(active.contains("2 active"));
         assert!(active.contains("MB/s"), "teks aktif memuat laju: {active}");
 
@@ -6119,9 +6055,10 @@ mod gui_app {
         let mut app = HyperFetchApp::new(manager, cfg, true, None);
 
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.draw_in(ui);
         });
+        out.textures_delta.clear();
         assert!(
             !out.shapes.is_empty(),
             "frame harus menghasilkan shape (UI benar-benar digambar, bukan no-op)"
@@ -6157,15 +6094,17 @@ mod gui_app {
         let ctx = egui::Context::default();
         let palette = *theme::palette();
         let mut query = String::new();
-        let out_hint = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out_hint = ctx.run_ui(egui::RawInput::default(), |ui| {
             widgets::search_pill(ui, &palette, "Search in the List", &mut query, 196.0);
         });
+        out_hint.textures_delta.clear();
         assert!(!out_hint.shapes.is_empty());
 
         let mut typed = "ubuntu".to_string();
-        let out_typed = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out_typed = ctx.run_ui(egui::RawInput::default(), |ui| {
             widgets::search_pill(ui, &palette, "Search in the List", &mut typed, 196.0);
         });
+        out_typed.textures_delta.clear();
         assert!(!out_typed.shapes.is_empty());
     }
 
@@ -6808,15 +6747,15 @@ mod install_payload {
         fs::write(&p, bytes).unwrap();
     }
 
-    /// Fixture build dir: 3 berkas root (`hf_extinstaller.exe` + `HyperFetch_ab_v2.ico` SENGAJA
-    /// tidak ada sehingga harus dilewati), `extension/` berisi `manifest.json` +
-    /// `icons/icon16.png`. Sumber memakai nama build (`hyperfetch.exe`, `hf_host.exe`).
+    /// Fixture build dir: 3 berkas root (`hf_extinstaller.exe` sengaja tidak ada sehingga
+    /// harus dilewati), `extension/` berisi `manifest.json` + `icons/icon16.png`. Sumber
+    /// memakai nama build (`hyperfetch.exe`, `hf_host.exe`).
     fn build_fixture(scratch: &ScratchDir) -> (PathBuf, PathBuf) {
         let build = scratch.path("build");
         let ext = scratch.path("ext_src");
         write(&build, "hyperfetch.exe", b"HFE-BIN");
         write(&build, "hf_host.exe", b"HOST-BIN");
-        write(&build, "HyperFetch.ico", b"ICO-BYTES");
+        write(&build, "Hyperfetch.ico", b"ICO-BYTES");
         write(&ext, "manifest.json", b"{\"manifest\":1}");
         write(&ext, "icons/icon16.png", b"PNG16");
         (build, ext)
@@ -6845,15 +6784,14 @@ mod install_payload {
                 ("hyperfetch.exe", "HyperFetch.exe"),
                 ("hf_host.exe", "HyperFetchHost.exe"),
                 ("hf_extinstaller.exe", "HyperFetch_Extension_Installer.exe"),
-                ("HyperFetch.ico", "HyperFetch.ico"),
-                ("HyperFetch_ab_v2.ico", "HyperFetch_ab_v2.ico"),
+                ("Hyperfetch.ico", "Hyperfetch.ico"),
             ]
         );
         assert_eq!(PROTECTED_FILES, ["config.json", "downloads.json"]);
     }
 
-    /// Step 1(a): 3 berkas root ada + `extension/**`, urutan persis; `hf_extinstaller.exe` dan
-    /// `HyperFetch_ab_v2.ico` yang tidak ada dilewati.
+    /// Step 1(a): 3 berkas root ada + `extension/**`, urutan persis; `hf_extinstaller.exe`
+    /// yang tidak ada dilewati.
     #[test]
     fn pack_payload_lists_root_then_extension() {
         let s = ScratchDir::new("pack_list");
@@ -6867,11 +6805,11 @@ mod install_payload {
             vec![
                 "HyperFetch.exe".to_string(),
                 "HyperFetchHost.exe".to_string(),
-                "HyperFetch.ico".to_string(),
+                "Hyperfetch.ico".to_string(),
                 "extension/manifest.json".to_string(),
                 "extension/icons/icon16.png".to_string(),
             ],
-            "daftar entri harus persis: 3 root (setup.exe + ab_v2 dilewati) lalu extension/**"
+            "daftar entri harus persis: 3 root (extinstaller dilewati) lalu extension/**"
         );
 
         // `payload_entries` membaca ulang zip dan harus setara daftar yang dilaporkan.
@@ -6901,7 +6839,7 @@ mod install_payload {
         for (rel, want) in [
             ("HyperFetch.exe", b"HFE-BIN".as_slice()),
             ("HyperFetchHost.exe", b"HOST-BIN".as_slice()),
-            ("HyperFetch.ico", b"ICO-BYTES".as_slice()),
+            ("Hyperfetch.ico", b"ICO-BYTES".as_slice()),
             ("extension/manifest.json", b"{\"manifest\":1}".as_slice()),
             ("extension/icons/icon16.png", b"PNG16".as_slice()),
         ] {
@@ -7038,7 +6976,7 @@ mod install_shortcut {
     #[test]
     fn lnk_round_trips_target_and_working_dir() {
         let s = ScratchDir::new("roundtrip");
-        let lnk = s.path("HyperFetch.lnk");
+        let lnk = s.path("Hyperfetch.lnk");
         let work = s.path("workdir");
         std::fs::create_dir_all(&work).unwrap();
         let target = PathBuf::from(r"C:\Windows\System32\notepad.exe");
@@ -7070,12 +7008,12 @@ mod install_shortcut {
         std::fs::create_dir_all(&work).unwrap();
         let target = PathBuf::from(r"C:\Windows\System32\notepad.exe");
 
-        let app_lnk = s.path("HyperFetch.lnk");
+        let app_lnk = s.path("Hyperfetch.lnk");
         create_shortcut(&app_lnk, &target, &work, None, APP_DESC).unwrap();
         let app = read_shortcut(&app_lnk).unwrap();
         assert_eq!(app.description, APP_DESC, "deskripsi .lnk aplikasi harus APP_DESC");
 
-        let un_lnk = s.path("Uninstall HyperFetch.lnk");
+        let un_lnk = s.path("Uninstall Hyperfetch.lnk");
         create_shortcut(&un_lnk, &target, &work, None, UNINSTALL_DESC).unwrap();
         let un = read_shortcut(&un_lnk).unwrap();
         assert_eq!(un.description, UNINSTALL_DESC, "deskripsi .lnk uninstall harus UNINSTALL_DESC");
@@ -7113,14 +7051,14 @@ mod install_shortcut {
     fn desktop_and_start_menu_paths_are_expected() {
         let desktop = norm(&desktop_lnk());
         assert!(
-            desktop.ends_with(r"Desktop\HyperFetch.lnk"),
-            "desktop_lnk harus berakhir `Desktop\\HyperFetch.lnk`, dapat {desktop:?}"
+            desktop.ends_with(r"Desktop\Hyperfetch.lnk"),
+            "desktop_lnk harus berakhir `Desktop\\Hyperfetch.lnk`, dapat {desktop:?}"
         );
 
         let programs = norm(&start_menu_dir());
         assert!(
-            programs.ends_with(r"Start Menu\Programs\HyperFetch"),
-            "start_menu_dir harus berakhir `Start Menu\\Programs\\HyperFetch`, dapat {programs:?}"
+            programs.ends_with(r"Start Menu\Programs\Hyperfetch"),
+            "start_menu_dir harus berakhir `Start Menu\\Programs\\Hyperfetch`, dapat {programs:?}"
         );
         println!("paths: desktop={desktop:?} start_menu={programs:?}");
     }
@@ -7131,11 +7069,11 @@ mod install_shortcut {
         let _f: fn() = notify_shell_icon_refresh;
     }
 
-    /// Nilai persis deskripsi yang dipakai C# (`SetupProgram.cs:206,216,219`).
+    /// Nilai persis deskripsi yang dipakai C#.
     #[test]
     fn descriptions_match_csharp_contract() {
-        assert_eq!(APP_DESC, "HyperFetch Multi-Segment Download Manager");
-        assert_eq!(UNINSTALL_DESC, "Uninstall HyperFetch");
+        assert_eq!(APP_DESC, "Hyperfetch Multi-Segment Download Manager");
+        assert_eq!(UNINSTALL_DESC, "Uninstall Hyperfetch");
     }
 }
 
@@ -7266,10 +7204,10 @@ mod install_registry {
 
         assert_eq!(
             key.get_value::<String, _>("DisplayName").unwrap(),
-            "HyperFetch Download Accelerator"
+            "Hyperfetch Download Accelerator"
         );
         assert_eq!(key.get_value::<String, _>("DisplayVersion").unwrap(), "9.9.9");
-        assert_eq!(key.get_value::<String, _>("Publisher").unwrap(), "HyperFetch");
+        assert_eq!(key.get_value::<String, _>("Publisher").unwrap(), "Hyperfetch");
         assert_eq!(
             key.get_value::<String, _>("InstallLocation").unwrap(),
             install_dir.to_string_lossy().to_string()
@@ -7479,7 +7417,7 @@ mod install_registry {
 mod install_icon {
     use hyperfetch::install::icon::{
         multi_size_ico_bytes, write_extension_icons, write_multi_size_ico, EXTENSION_ICON_SIZES,
-        ICO_ACCENT, ICO_BACKGROUND, ICO_SIBLING_NAME, ICO_SIZES,
+        ICO_ACCENT, ICO_BACKGROUND, ICO_FILE_NAME, ICO_SIZES,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -7532,7 +7470,7 @@ mod install_icon {
     #[test]
     fn ico_header_and_frames_are_consistent() {
         let s = ScratchDir::new("header");
-        let ico = s.path("HyperFetch.ico");
+        let ico = s.path("Hyperfetch.ico");
         write_multi_size_ico(&ico).expect("write_multi_size_ico harus sukses");
         let b = fs::read(&ico).expect("berkas ICO harus bisa dibaca");
 
@@ -7609,23 +7547,19 @@ mod install_icon {
         );
     }
 
-    /// Step 1(b): berkas saudara `HyperFetch_ab_v2.ico` di direktori yang sama byte-identik
-    /// dengan `HyperFetch.ico` (paritas `WriteMultiSizeIco`).
+    /// Step 1(b): hanya `Hyperfetch.ico` yang ditulis (tanpa file saudara `ab_v2`).
     #[test]
-    fn ico_sibling_file_is_written_identical() {
-        let s = ScratchDir::new("sibling");
-        let main = s.path("HyperFetch.ico");
+    fn ico_file_name_is_hyperfetch_without_sibling() {
+        let s = ScratchDir::new("single_ico");
+        let main = s.path(ICO_FILE_NAME);
         write_multi_size_ico(&main).expect("write_multi_size_ico harus sukses");
 
-        let sibling = s.path(ICO_SIBLING_NAME);
-        assert!(main.is_file(), "HyperFetch.ico harus ada");
-        assert!(sibling.is_file(), "{ICO_SIBLING_NAME} harus ada");
-        assert_eq!(ICO_SIBLING_NAME, "HyperFetch_ab_v2.ico");
-
-        let a = fs::read(&main).unwrap();
-        let c = fs::read(&sibling).unwrap();
-        assert_eq!(a, c, "ICO saudara harus byte-identik dengan ICO utama");
-        println!("sibling: {ICO_SIBLING_NAME} = {} byte, identik", c.len());
+        assert_eq!(ICO_FILE_NAME, "Hyperfetch.ico");
+        assert!(main.is_file(), "Hyperfetch.ico harus ada");
+        assert!(
+            !s.path("HyperFetch_ab_v2.ico").exists(),
+            "HyperFetch_ab_v2.ico tidak boleh ditulis"
+        );
     }
 
     /// Step 1(c): 4 PNG (`icon16/32/48/128.png`) bisa dibuka `image` dengan dimensi benar;
@@ -7697,17 +7631,12 @@ mod install_icon {
         fs::create_dir_all(&a).unwrap();
         fs::create_dir_all(&b).unwrap();
 
-        write_multi_size_ico(&a.join("HyperFetch.ico")).unwrap();
-        write_multi_size_ico(&b.join("HyperFetch.ico")).unwrap();
+        write_multi_size_ico(&a.join("Hyperfetch.ico")).unwrap();
+        write_multi_size_ico(&b.join("Hyperfetch.ico")).unwrap();
         assert_eq!(
-            fs::read(a.join("HyperFetch.ico")).unwrap(),
-            fs::read(b.join("HyperFetch.ico")).unwrap(),
+            fs::read(a.join("Hyperfetch.ico")).unwrap(),
+            fs::read(b.join("Hyperfetch.ico")).unwrap(),
             "byte ICO harus identik antar pemanggilan"
-        );
-        assert_eq!(
-            fs::read(a.join(ICO_SIBLING_NAME)).unwrap(),
-            fs::read(b.join(ICO_SIBLING_NAME)).unwrap(),
-            "byte ICO saudara harus identik antar pemanggilan"
         );
         assert_eq!(
             multi_size_ico_bytes().unwrap(),

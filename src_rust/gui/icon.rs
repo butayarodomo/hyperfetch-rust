@@ -1,76 +1,56 @@
-//! Ikon aplikasi & tray — rasterisasi deterministik di CPU, tanpa GPU dan tanpa crate grafis.
+//! Ikon aplikasi & tray — rasterisasi deterministik di CPU (Option 4: Hex Core).
 //!
-//! Acuan bentuk & warna: `IconFactory.RenderMasterLogo256` (`src/IconFactory.cs:189-304`).
-//! Urutan lukis C# dipertahankan: (1) disc luar bergradien linear cyan→ungu, (2) disc dalam
-//! `cDeep` gelap, (3) cradle bergradien di lengkung bawah disc dalam, (4) panah unduh
-//! bergradien vertikal putih→`#E8F0FF`. Latar kanvas transparan (`g.Clear(Color.Transparent)`),
-//! jadi seluruh area di luar disc beralfa 0.
+//! Desain & warna mengikuti `DarkTheme` (`theme.rs`) dan `IconFactory.RenderMasterLogo256`:
+//! 1. Lencana heksagon bersudut membulat (`60*i - 90` deg) dengan isi gradien 135°
+//!    `BgSurface` (`#191B22`) -> deep canvas (`#0F1016`) dan border gradien
+//!    `AccentCyan` (`#56A8F5`) -> `AccentPurple` (`#A367F7`).
+//! 2. Cincin heksagon dalam tipis `rgba(136, 152, 252, 55)`.
+//! 3. Monogram "H" bergaya (dua pilar vertikal membulat + palang tengah V-bridge) dengan
+//!    gradien vertikal `AccentInk` (`#FAFBFF`) -> `AccentOnSurface` (`#8898FC`).
+//! 4. Berlian pulse kecil di bawah simpul V-bridge bergradien `AccentCyan` (`#56A8F5`) ->
+//!    `AccentPrimary` (`#7C72F6`) (atau `AccentPurple` `#A367F7` saat `active_accent`).
 //!
-//! Port ini **tidak** memakai GDI+, `tiny-skia`, atau `resvg`: setiap piksel keluar dari
-//! supersampling 4x4 (16 sampel) dengan akumulasi *un-premultiplied* — alfa = fraksi sampel
-//! yang tertutup, RGB = rata-rata sampel tertutup — sehingga tepi disc/ring/panah ter-blend.
-//! Hasilnya deterministik: tidak ada state global, cache, waktu, atau seed acak.
-//!
-//! Perbedaan yang tersisa dari C# (dicatat di laporan fix round 4):
-//! - Sudut panah poligon tajam; `CreateFilletedPolygon` (radius fillet 0.022-0.055 S) tidak ditiru.
-//! - Downsampling: C# merender 256x256 lalu `StepDownsample` bikubik progresif; port ini
-//!   merasterisasi langsung pada ukuran target dengan 16 sampel/piksel (bukan bikubik).
-//! - Varian `activeAccent` (ungu `#845EFF`) tidak dipakai: API publik tidak punya parameter itu,
-//!   jadi selalu ungu pasif `#A65CFC` seperti C# dengan `activeAccent == false`.
+//! Setiap piksel keluar dari supersampling 4x4 (16 sampel) dengan akumulasi
+//! *un-premultiplied* dan latar luar transparan (`alpha == 0`). Deterministik penuh.
 
 use std::io;
 use std::path::Path;
 
-/// Empat ukuran ikon extension/installer — paritas `IconFactory.EnsureExtensionIcons`
-/// (`src/IconFactory.cs:870`), yang menulis `icon16.png`..`icon128.png`.
+/// Empat ukuran ikon extension/installer (`icon16.png`..`icon128.png`).
 pub const ICON_SIZES: [u32; 4] = [16, 32, 48, 128];
 
-/// Latar mode gelap `#13141A` (= 19,20,26) — acuan brief untuk area gelap di dalam disc.
-/// Di C# area luar disc transparan, bukan warna ini; test membandingkannya dengan `ICON_INNER`.
+/// Latar mode gelap `#13141A` (= 19,20,26).
 pub const ICON_BACKGROUND: [u8; 3] = [19, 20, 26];
 
-/// Warna tengah gradien disc `accent_primary` `#7C72F6` (= 124,114,246). C# tidak memakai
-/// warna solid: nilai ini kira-kira titik `t ≈ 0.57` gradien `#44B4FF → #A65CFC`.
+/// Warna aksen utama `accent_primary` `#7C72F6` (= 124,114,246).
 pub const ICON_ACCENT: [u8; 3] = [124, 114, 246];
 
-/// Warna rujukan tanda panah versi Task 7 (`accent_ink` `#FAFBFF`). Panah sekarang bergradien
-/// `#FFFFFF → #E8F0FF` seperti C#; konstanta tinggal acuan toleransi test.
+/// Warna teks terang `accent_ink` `#FAFBFF` (= 250,251,255).
 pub const ICON_INK: [u8; 3] = [250, 251, 255];
 
-/// Disc dalam: `cDeep` `Color.FromArgb(20, 23, 33)` (`IconFactory.cs:207`) = `#141721`.
-pub const ICON_INNER: [u8; 3] = [20, 23, 33];
+/// Gradien dasar isian heksagon: `BgSurface` `#191B22` (= 25,27,34).
+pub const ICON_FILL_TOP: [u8; 3] = [25, 27, 34];
 
-/// Gradien disc: `cCyan` `Color.FromArgb(68, 180, 255)` (`IconFactory.cs:208`) = `#44B4FF`.
-pub const GRADIENT_CYAN: [u8; 3] = [68, 180, 255];
+/// Gradien akhir isian heksagon: deep canvas `#0F1016` (= 15,16,22).
+pub const ICON_INNER: [u8; 3] = [15, 16, 22];
 
-/// Gradien disc: `cPurple` `Color.FromArgb(166, 92, 252)` (`IconFactory.cs:209`) = `#A65CFC`.
-pub const GRADIENT_PURPLE: [u8; 3] = [166, 92, 252];
+/// Gradien aksen awal: `AccentCyan` `#56A8F5` (= 86,168,245).
+pub const GRADIENT_CYAN: [u8; 3] = [86, 168, 245];
 
-/// Ujung atas gradien panah: `Color.FromArgb(255, 255, 255)` (`IconFactory.cs:288`).
-pub const ARROW_TOP: [u8; 3] = [255, 255, 255];
+/// Gradien aksen akhir: `AccentPurple` `#A367F7` (= 163,103,247).
+pub const GRADIENT_PURPLE: [u8; 3] = [163, 103, 247];
 
-/// Ujung bawah gradien panah: `Color.FromArgb(232, 240, 255)` (`IconFactory.cs:288`) = `#E8F0FF`.
-pub const ARROW_BOTTOM: [u8; 3] = [232, 240, 255];
+/// Gradien bawah monogram H: `AccentOnSurface` `#8898FC` (= 136,152,252).
+pub const INK_BOTTOM: [u8; 3] = [136, 152, 252];
+
+/// Cincin heksagon dalam tipis: `rgba(136, 152, 252, 55)`.
+const INNER_RING_RGB: [u8; 3] = [136, 152, 252];
+const INNER_RING_ALPHA: f32 = 55.0 / 255.0;
 
 /// Sub-sampel per sumbu; 4x4 = 16 sampel per piksel (anti-aliasing tanpa GPU).
 const SUPERSAMPLE: u32 = 4;
 
-/// Padding luar sebagai fraksi sisi: C# `pad = 10f` pada kanvas 256 (`IconFactory.cs:201`).
-const PAD: f32 = 10.0 / 256.0;
-
-/// Lebar ring sebagai fraksi sisi: C# `ringWidth = 24f` pada kanvas 256 (`:220`).
-const RING_WIDTH: f32 = 24.0 / 256.0;
-
-// Geometri panah (fraksi sisi) — `IconFactory.cs:263-269`.
-const SHAFT_HALF: f32 = 0.082;
-const WING_HALF: f32 = 0.245;
-const TOP_Y: f32 = 0.205;
-const ARMPIT_Y: f32 = 0.435;
-const WING_TOP_Y: f32 = 0.415;
-const TIP_Y: f32 = 0.665;
-
-/// Interpolasi linear per kanal; `t` dijepit ke `[0, 1]` sehingga `t == 0` dan `t == 1`
-/// menghasilkan warna titik akhir **persis**.
+/// Interpolasi linear per kanal; `t` dijepit ke `[0, 1]`.
 fn lerp(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
     let mix = |i: usize| {
@@ -80,24 +60,52 @@ fn lerp(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     [mix(0), mix(1), mix(2)]
 }
 
-/// Poligon panah unduh (`arrowPts`, `IconFactory.cs:271-280`) dalam koordinat piksel.
-///
-/// Sudut membulat C# (`CreateFilletedPolygon`) tidak ditiru; poligon tajam dipakai supaya
-/// rasterisasinya sederhana dan bisa dibuktikan tanpa ketergantungan crate gambar.
-fn arrow_polygon(side: f32) -> [(f32, f32); 7] {
-    let cx = side * 0.5;
-    [
-        (cx - side * SHAFT_HALF, side * TOP_Y),
-        (cx + side * SHAFT_HALF, side * TOP_Y),
-        (cx + side * SHAFT_HALF, side * ARMPIT_Y),
-        (cx + side * WING_HALF, side * WING_TOP_Y),
-        (cx, side * TIP_Y),
-        (cx - side * WING_HALF, side * WING_TOP_Y),
-        (cx - side * SHAFT_HALF, side * ARMPIT_Y),
-    ]
+fn blend_over(dst: [u8; 3], src: [u8; 3], alpha: f32) -> [u8; 3] {
+    let a = alpha.clamp(0.0, 1.0);
+    let mix = |i: usize| {
+        let v = dst[i] as f32 * (1.0 - a) + src[i] as f32 * a;
+        v.round().clamp(0.0, 255.0) as u8
+    };
+    [mix(0), mix(1), mix(2)]
 }
 
-/// Uji titik-dalam-poligon (even-odd ray casting). Deterministik, tanpa alokasi.
+/// Signed distance untuk heksagon berujung runcing di atas/bawah (`60*i - 90` deg)
+/// dengan jari-jari luar `circumradius` dan radius sudut `corner_r`.
+fn sd_rounded_hex(px: f32, py: f32, cx: f32, cy: f32, circumradius: f32, corner_r: f32) -> f32 {
+    // Rotasi 90° (tukar x & y) mengubah heksagon flat-top menjadi pointy-top.
+    let mut x = (py - cy).abs();
+    let mut y = (px - cx).abs();
+    const KX: f32 = -0.8660254;
+    const KY: f32 = 0.5;
+    const KZ: f32 = 0.57735027;
+
+    let dot = KX * x + KY * y;
+    if dot < 0.0 {
+        x -= 2.0 * dot * KX;
+        y -= 2.0 * dot * KY;
+    }
+
+    let r_apothem = circumradius * 0.8660254 - corner_r * KZ;
+    let clamped_x = x.clamp(-KZ * r_apothem, KZ * r_apothem);
+    let dx = x - clamped_x;
+    let dy = y - r_apothem;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let sd = if dy < 0.0 { -dist } else { dist };
+    sd - corner_r
+}
+
+/// Signed distance untuk persegi panjang bersudut membulat.
+fn sd_rounded_rect(px: f32, py: f32, x0: f32, y0: f32, w: f32, h: f32, r: f32) -> f32 {
+    let hx = w * 0.5;
+    let hy = h * 0.5;
+    let dx = (px - (x0 + hx)).abs() - (hx - r);
+    let dy = (py - (y0 + hy)).abs() - (hy - r);
+    let ox = dx.max(0.0);
+    let oy = dy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + dx.min(0.0).max(dy.min(0.0)) - r
+}
+
+/// Uji titik-dalam-poligon (even-odd ray casting).
 fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     let mut inside = false;
     let n = poly.len();
@@ -113,132 +121,102 @@ fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     inside
 }
 
-/// Lengkung cradle bawah (`IconFactory.cs:236-262`): busur `16°`..`164°` pada tepi bawah disc
-/// dalam, ditutup kurva Bezier kubik dengan kendali `(cx ∓ 0.35r, cy + 0.14r)`. Daerah isian
-/// adalah bulan-sabit di bawah kurva: titik harus di dalam disc dalam, `x` di antara kedua
-/// ujung busur, dan `y` di bawah kurva (sumbu `y` GDI+ menghadap ke bawah).
-struct Cradle {
-    cx: f32,
-    cy: f32,
-    r: f32,
-    x0: f32,
-    x1: f32,
-    /// Titik kurva terurut naik pada `x` (kurva monoton karena `x(t)` monoton).
-    curve: Vec<(f32, f32)>,
+/// Jarak terdekat titik ke tepi poligon; negatif di dalam, positif di luar.
+fn sd_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> f32 {
+    let n = poly.len();
+    let mut min_d2 = f32::MAX;
+    for i in 0..n {
+        let (ax, ay) = poly[i];
+        let (bx, by) = poly[(i + 1) % n];
+        let ex = bx - ax;
+        let ey = by - ay;
+        let wx = px - ax;
+        let wy = py - ay;
+        let len2 = ex * ex + ey * ey;
+        let t = if len2 > 1e-6 {
+            ((wx * ex + wy * ey) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = wx - ex * t;
+        let dy = wy - ey * t;
+        let d2 = dx * dx + dy * dy;
+        if d2 < min_d2 {
+            min_d2 = d2;
+        }
+    }
+    let d = min_d2.sqrt();
+    if point_in_polygon(px, py, poly) { -d } else { d }
 }
 
-impl Cradle {
-    fn new(side: f32) -> Self {
-        let center = side * 0.5;
-        let r = side * 0.5 - side * PAD - side * RING_WIDTH;
-        let rad_l = 164.0f32.to_radians();
-        let rad_r = 16.0f32.to_radians();
-        let p0 = (center + rad_l.cos() * r, center + rad_l.sin() * r);
-        let p3 = (center + rad_r.cos() * r, center + rad_r.sin() * r);
-        let c1 = (center - r * 0.35, center + r * 0.14);
-        let c2 = (center + r * 0.35, center + r * 0.14);
-        const STEPS: u32 = 64;
-        let curve: Vec<(f32, f32)> = (0..=STEPS)
-            .map(|i| {
-                let t = i as f32 / STEPS as f32;
-                let mt = 1.0 - t;
-                let (b0, b1, b2, b3) =
-                    (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
-                (
-                    b0 * p0.0 + b1 * c1.0 + b2 * c2.0 + b3 * p3.0,
-                    b0 * p0.1 + b1 * c1.1 + b2 * c2.1 + b3 * p3.1,
-                )
-            })
-            .collect();
-        let (x0, x1) = (curve[0].0, curve[curve.len() - 1].0);
-        Self { cx: center, cy: center, r, x0, x1, curve }
-    }
+/// Warna satu titik sampel untuk logo Option 4 (Hex Core), atau `None` jika transparan.
+fn sample_color(px: f32, py: f32, side: f32, active_accent: bool) -> Option<[u8; 3]> {
+    let s = side / 256.0;
+    let cx = 128.0 * s;
+    let cy = 128.0 * s;
 
-    /// `y` kurva pada `x` — interpolasi linear di antara titik sampel.
-    fn curve_y(&self, x: f32) -> f32 {
-        let n = self.curve.len();
-        if x <= self.curve[0].0 {
-            return self.curve[0].1;
-        }
-        if x >= self.curve[n - 1].0 {
-            return self.curve[n - 1].1;
-        }
-        let (mut lo, mut hi) = (0usize, n - 1);
-        while hi - lo > 1 {
-            let mid = (lo + hi) / 2;
-            if self.curve[mid].0 <= x {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let (xa, ya) = self.curve[lo];
-        let (xb, yb) = self.curve[hi];
-        if xb <= xa {
-            return ya;
-        }
-        ya + (yb - ya) * (x - xa) / (xb - xa)
-    }
-
-    fn contains(&self, px: f32, py: f32) -> bool {
-        if px < self.x0 || px > self.x1 {
-            return false;
-        }
-        let dx = px - self.cx;
-        let dy = py - self.cy;
-        if dx * dx + dy * dy > self.r * self.r {
-            return false;
-        }
-        py >= self.curve_y(px)
-    }
-}
-
-/// Warna satu titik sampel, atau `None` bila titik itu di luar disc (= transparan).
-///
-/// Urutan prioritas mengikuti urutan lukis C#: panah > cradle > disc dalam > disc bergradien.
-fn sample_color(
-    px: f32,
-    py: f32,
-    side: f32,
-    arrow: &[(f32, f32); 7],
-    cradle: &Cradle,
-) -> Option<[u8; 3]> {
-    let center = side * 0.5;
-    let dx = px - center;
-    let dy = py - center;
-    let dist2 = dx * dx + dy * dy;
-    let outer_radius = side * 0.5 - side * PAD;
-    if dist2 > outer_radius * outer_radius {
+    let outer_sd = sd_rounded_hex(px, py, cx, cy, 114.0 * s, 11.0 * s);
+    let border_half = (4.25 * s).max(0.45);
+    if outer_sd > border_half {
         return None;
     }
 
-    if point_in_polygon(px, py, arrow) {
-        let t = (py - side * TOP_Y) / (side * (TIP_Y - TOP_Y));
-        return Some(lerp(ARROW_TOP, ARROW_BOTTOM, t));
+    // Gradien diagonal 135° dari (14,14) -> (242,242) (dinormalisasi terhadap skala s).
+    let g_start = 14.0 * s;
+    let g_span = 228.0 * s;
+    let t_diag = ((px - g_start) + (py - g_start)) / (2.0 * g_span);
+
+    if outer_sd >= -border_half {
+        return Some(lerp(GRADIENT_CYAN, GRADIENT_PURPLE, t_diag));
     }
 
-    let inner_radius = outer_radius - side * RING_WIDTH;
-    if dist2 <= inner_radius * inner_radius {
-        if cradle.contains(px, py) {
-            // Gradien cradle: `(innerCircle.Left, Top) -> (Right, Bottom)`, warna sama.
-            let inner_left = center - inner_radius;
-            let t = ((px - inner_left) + (py - inner_left)) / (4.0 * inner_radius);
-            return Some(lerp(GRADIENT_CYAN, GRADIENT_PURPLE, t));
-        }
-        return Some(ICON_INNER);
+    // Pulse diamond di bawah simpul V-bridge.
+    let diamond = [
+        (128.0 * s, 161.0 * s),
+        (141.0 * s, 176.0 * s),
+        (128.0 * s, 191.0 * s),
+        (115.0 * s, 176.0 * s),
+    ];
+    if sd_polygon(px, py, &diamond) <= 1.2 * s {
+        let pulse_t = ((px - 115.0 * s) + (py - 161.0 * s)) / ((26.0 + 30.0) * s);
+        let pulse_end = if active_accent {
+            GRADIENT_PURPLE
+        } else {
+            ICON_ACCENT
+        };
+        return Some(lerp(GRADIENT_CYAN, pulse_end, pulse_t));
     }
 
-    // Gradien disc: `(pad,pad) -> (pad+side, pad+side)`, yaitu diagonal 45°.
-    let pad = side * PAD;
-    let t = ((px - pad) + (py - pad)) / (2.0 * (side - 2.0 * pad));
-    Some(lerp(GRADIENT_CYAN, GRADIENT_PURPLE, t))
+    // Monogram "H" (dua pilar membulat + palang tengah V-bridge).
+    let in_left = sd_rounded_rect(px, py, 76.0 * s, 64.0 * s, 26.0 * s, 126.0 * s, 10.0 * s) <= 0.0;
+    let in_right = sd_rounded_rect(px, py, 154.0 * s, 64.0 * s, 26.0 * s, 126.0 * s, 10.0 * s) <= 0.0;
+    let v_bridge = [
+        (94.0 * s, 102.0 * s),
+        (128.0 * s, 126.0 * s),
+        (162.0 * s, 102.0 * s),
+        (162.0 * s, 126.0 * s),
+        (128.0 * s, 150.0 * s),
+        (94.0 * s, 126.0 * s),
+    ];
+    let in_bridge = sd_polygon(px, py, &v_bridge) <= 1.2 * s;
+    if in_left || in_right || in_bridge {
+        let t_ink = (py - 62.0 * s) / (130.0 * s);
+        return Some(lerp(ICON_INK, INK_BOTTOM, t_ink));
+    }
+
+    // Isian gelap dasar + cincin heksagon dalam tipis.
+    let mut fill = lerp(ICON_FILL_TOP, ICON_INNER, t_diag);
+    let inner_sd = sd_rounded_hex(px, py, cx, cy, 98.0 * s, 9.0 * s);
+    let inner_half = (1.1 * s).max(0.35);
+    if inner_sd.abs() <= inner_half {
+        fill = blend_over(fill, INNER_RING_RGB, INNER_RING_ALPHA);
+    }
+    Some(fill)
 }
 
-/// Render ikon RGBA8 berukuran `size x size`; area di luar disc beralfa 0 dan RGB 0.
-fn render(size: u32) -> Vec<u8> {
+/// Render ikon RGBA8 berukuran `size x size`; area di luar heksagon beralfa 0 dan RGB 0.
+fn render(size: u32, active_accent: bool) -> Vec<u8> {
     let side = size as f32;
-    let arrow = arrow_polygon(side);
-    let cradle = Cradle::new(side);
     let step = 1.0 / SUPERSAMPLE as f32;
     let samples = SUPERSAMPLE * SUPERSAMPLE;
     let mut out = vec![0u8; (size as usize) * (size as usize) * 4];
@@ -251,7 +229,7 @@ fn render(size: u32) -> Vec<u8> {
                 let py = y as f32 + (sy as f32 + 0.5) * step;
                 for sx in 0..SUPERSAMPLE {
                     let px = x as f32 + (sx as f32 + 0.5) * step;
-                    if let Some(c) = sample_color(px, py, side, &arrow, &cradle) {
+                    if let Some(c) = sample_color(px, py, side, active_accent) {
                         acc[0] += c[0] as u32;
                         acc[1] += c[1] as u32;
                         acc[2] += c[2] as u32;
@@ -260,7 +238,7 @@ fn render(size: u32) -> Vec<u8> {
                 }
             }
             if covered == 0 {
-                continue; // di luar disc: tetap (0,0,0,0)
+                continue;
             }
             let offset = ((y * size + x) * 4) as usize;
             for k in 0..3 {
@@ -274,21 +252,19 @@ fn render(size: u32) -> Vec<u8> {
 
 /// Ikon aplikasi sebagai RGBA8: `(buffer, lebar, tinggi)` dengan
 /// `buffer.len() == size * size * 4`.
-///
-/// Murni dan deterministik: dua pemanggilan dengan `size` sama menghasilkan byte identik.
-/// Piksel di luar disc beralfa 0 (latar transparan seperti C#). `size == 0` mengembalikan
-/// buffer kosong berdimensi `0 x 0`.
 pub fn app_icon_rgba(size: u32) -> (Vec<u8>, u32, u32) {
+    app_icon_rgba_with_accent(size, false)
+}
+
+/// Varian ikon dengan opsi aksen aktif (ungu lebih terang pada pulse diamond).
+pub fn app_icon_rgba_with_accent(size: u32, active_accent: bool) -> (Vec<u8>, u32, u32) {
     if size == 0 {
         return (Vec::new(), 0, 0);
     }
-    (render(size), size, size)
+    (render(size, active_accent), size, size)
 }
 
 /// Tulis ikon `size` ke `path` sebagai PNG 8-bit RGBA.
-///
-/// Pemanggil menentukan direktori tujuan (installer Tahap D yang menulis ke folder extension);
-/// fungsi ini tidak pernah menyentuh folder `extension/` di repo.
 pub fn save_png(path: &Path, size: u32) -> io::Result<()> {
     let (rgba, width, height) = app_icon_rgba(size);
     image::save_buffer_with_format(

@@ -141,14 +141,13 @@ fn silent_install_to_scratch_dir() {
     );
     assert_installed(&out);
 
-    // Binari + 2 ICO + manifest native host.
+    // Binari + ICO + manifest native host.
     for name in [
         MAIN_EXE,
         HOST_EXE,
         EXT_INSTALLER_EXE,
         UNINSTALLER_EXE,
-        "HyperFetch.ico",
-        "HyperFetch_ab_v2.ico",
+        "Hyperfetch.ico",
         "HyperFetchHost.json",
     ] {
         assert!(
@@ -167,10 +166,10 @@ fn silent_install_to_scratch_dir() {
     assert!(inst.join("HyperFetchExt.zip").is_file());
 
     // Shortcut ditulis di root scratch (Desktop/Start Menu test), bukan milik OS.
-    assert!(shortcuts.join("Desktop").join("HyperFetch.lnk").is_file());
-    let sm = shortcuts.join("Start Menu").join("HyperFetch");
-    assert!(sm.join("HyperFetch.lnk").is_file());
-    assert!(sm.join("Uninstall HyperFetch.lnk").is_file());
+    assert!(shortcuts.join("Desktop").join("Hyperfetch.lnk").is_file());
+    let sm = shortcuts.join("Start Menu").join("Hyperfetch");
+    assert!(sm.join("Hyperfetch.lnk").is_file());
+    assert!(sm.join("Uninstall Hyperfetch.lnk").is_file());
 
     // Key uninstall hidup di bawah root test dan menunjuk direktori instalasi ini.
     let key_path = format!(
@@ -295,7 +294,7 @@ fn pack_payload_matches_expected_entries() {
     std::fs::create_dir_all(fixture.join("extension").join("icons")).unwrap();
     std::fs::write(fixture.join("hyperfetch.exe"), b"main-binary").unwrap();
     std::fs::write(fixture.join("hf_host.exe"), b"host-binary").unwrap();
-    std::fs::write(fixture.join("HyperFetch.ico"), b"ico").unwrap();
+    std::fs::write(fixture.join("Hyperfetch.ico"), b"ico").unwrap();
     std::fs::write(fixture.join("extension").join("manifest.json"), b"{}").unwrap();
     std::fs::write(fixture.join("extension").join("icons").join("icon16.png"), b"png").unwrap();
     std::fs::copy(setup_bin(), fixture.join("packer.exe")).expect("salin biner setup");
@@ -319,7 +318,7 @@ fn pack_payload_matches_expected_entries() {
         vec![
             "HyperFetch.exe".to_string(),
             "HyperFetchHost.exe".to_string(),
-            "HyperFetch.ico".to_string(),
+            "Hyperfetch.ico".to_string(),
             "extension/manifest.json".to_string(),
             "extension/icons/icon16.png".to_string(),
         ],
@@ -398,9 +397,9 @@ fn payload_extension_installer_is_not_recursive() {
     );
 }
 
-/// Step 1(d): `--gen-icon` menulis 2 ICO (byte-identik) + 4 PNG ikon extension.
+/// Step 1(d): `--gen-icon` menulis `Hyperfetch.ico` + 4 PNG ikon extension.
 #[test]
-fn gen_icon_writes_two_ico_and_four_png() {
+fn gen_icon_writes_ico_and_four_png() {
     let scratch = Scratch::new("icon");
     let root = scratch.path().join("iconroot");
     std::fs::create_dir_all(&root).unwrap();
@@ -409,15 +408,9 @@ fn gen_icon_writes_two_ico_and_four_png() {
     let out = run_exe(&root.join("setup.exe"), &[], None, &[OsStr::new("--gen-icon")]);
     assert!(out.status.success(), "gen-icon harus keluar 0: {}", diag(&out));
 
-    let ico = root.join("HyperFetch.ico");
-    let sibling = root.join("HyperFetch_ab_v2.ico");
-    assert!(ico.is_file(), "HyperFetch.ico harus ada");
-    assert!(sibling.is_file(), "HyperFetch_ab_v2.ico harus ada");
-    assert_eq!(
-        std::fs::read(&ico).unwrap(),
-        std::fs::read(&sibling).unwrap(),
-        "kedua ICO harus byte-identik"
-    );
+    let ico = root.join("Hyperfetch.ico");
+    assert!(ico.is_file(), "Hyperfetch.ico harus ada");
+    assert!(!root.join("HyperFetch_ab_v2.ico").exists(), "HyperFetch_ab_v2.ico tidak boleh ditulis");
 
     for size in [16u32, 32, 48, 128] {
         let png = root.join("extension").join("icons").join(format!("icon{size}.png"));
@@ -448,7 +441,7 @@ fn uninstall_keeps_user_files() {
     let shortcuts = scratch.path().join("shortcuts");
     let desk = shortcuts.join("Desktop");
     std::fs::create_dir_all(&desk).unwrap();
-    std::fs::write(desk.join("HyperFetch.lnk"), b"lnk").unwrap();
+    std::fs::write(desk.join("Hyperfetch.lnk"), b"lnk").unwrap();
 
     let sub = TempSub::new("uninstall");
     let dir_arg = format!("--dir={}", inst.display());
@@ -473,7 +466,7 @@ fn uninstall_keeps_user_files() {
         );
     }
     assert!(!inst.join("extension").exists(), "isi payload harus terhapus");
-    assert!(!desk.join("HyperFetch.lnk").exists(), "shortcut test harus terhapus");
+    assert!(!desk.join("Hyperfetch.lnk").exists(), "shortcut test harus terhapus");
 
     assert_eq!(
         std::fs::read(inst.join("config.json")).unwrap(),

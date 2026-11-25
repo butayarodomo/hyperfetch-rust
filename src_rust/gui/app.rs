@@ -366,7 +366,7 @@ pub struct HyperFetchApp {
     capture_items: Option<Vec<DownloadItem>>,
     /// Baris terlihat yang harus terseleksi di jalur capture (`None` = tanpa seleksi).
     capture_selected: Option<usize>,
-    /// Apakah cabang sub-kategori di bawah `All Downloads` diperluas di sidebar ABDM.
+    /// Apakah cabang sub-kategori di bawah `All Downloads` diperluas di sidebar.
     rail_expanded: bool,
 }
 
@@ -573,7 +573,7 @@ impl HyperFetchApp {
             .sum();
 
         let tip = tooltip_text_detailed(
-            "HyperFetch",
+            "Hyperfetch",
             self.active_items,
             self.total_speed_bps,
             self.port,
@@ -711,7 +711,7 @@ impl HyperFetchApp {
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
-        // Bilah atas bersih bergaya ABDM: brand badge di kiri + utilitas kanan (Search pill, Speed, Theme).
+        // Bilah atas bersih: brand badge di kiri + utilitas kanan (Search pill, Speed, Theme).
         // `ui.add_space(10.0)` di kiri mempertahankan piksel (5,5) sebagai `bg_canvas` polos.
         egui::Panel::top("hyperfetch_header")
             .exact_size(HEADER_HEIGHT)
@@ -1260,7 +1260,7 @@ impl HyperFetchApp {
                     ui.add_space(4.0);
                     ui.checkbox(
                         &mut self.options_ask_capture,
-                        "Confirm before starting browser download captures (ABDM popup)",
+                        "Confirm before starting browser download captures",
                     );
                 });
             match action {
@@ -1671,7 +1671,7 @@ impl HyperFetchApp {
         self.task_anchors
             .retain(|id, _| self.open_windows.contains(id));
 
-        // 1. Popup konfirmasi capture "New Download" ABDM (native OS window standalone).
+        // 1. Popup konfirmasi capture "New Download" (native OS window standalone).
         for cap_id in self.pending_captures.iter().map(|c| c.id).collect::<Vec<_>>() {
             let cap_size = [560.0, 345.0];
             let initial_pos = *self.capture_positions.entry(cap_id).or_insert_with(|| {
@@ -1680,7 +1680,7 @@ impl HyperFetchApp {
             });
             let vp_id = egui::ViewportId::from_hash_of(("hyperfetch_capture_popup", cap_id));
             let builder = egui::ViewportBuilder::default()
-                .with_title("New Download - HyperFetch")
+                .with_title("New Download - Hyperfetch")
                 .with_inner_size(cap_size)
                 .with_resizable(false)
                 .with_position(initial_pos)
@@ -2018,7 +2018,7 @@ fn is_running(item: &DownloadItem) -> bool {
     item.status == status::DOWNLOADING || item.status == status::CONNECTING
 }
 
-/// Hitung jumlah item per kategori/status untuk badge angka di sidebar ABDM.
+/// Hitung jumlah item per kategori/status untuk badge angka di sidebar.
 fn category_count(items: &[DownloadItem], category: &str) -> usize {
     match category {
         "All Downloads" => items.len(),
@@ -2081,7 +2081,7 @@ fn header_pill_button(
     resp
 }
 
-/// Brand emblem logo resmi HyperFetch di kiri header (identik dengan ikon tray/window/installer,
+/// Brand emblem logo resmi Hyperfetch di kiri header (identik dengan ikon tray/window/installer,
 /// sambil tetap menjaga piksel `(5, 5)` sebagai `bg_canvas` polos).
 fn draw_header_brand(
     ui: &mut egui::Ui,
@@ -2098,7 +2098,7 @@ fn draw_header_brand(
             icons::draw_icon(ui.painter(), rect.shrink(2.0), "arrow_down", p.accent_cyan);
         }
         ui.label(
-            egui::RichText::new("HyperFetch")
+            egui::RichText::new("Hyperfetch")
                 .size(14.0)
                 .color(p.text_primary)
                 .strong(),
@@ -2138,7 +2138,7 @@ fn resolve_extension_dirs() -> (std::path::PathBuf, std::path::PathBuf, bool) {
     (fallback, ext, false)
 }
 
-/// Satu baris kategori/status di sidebar kiri gaya ABDM (pil terpilih + bar aksen kiri 3px +
+/// Satu baris kategori/status di sidebar kiri (pil terpilih + bar aksen kiri 3px +
 /// chevron opsional + ikon vektor + label + hitungan kanan).
 /// Mengembalikan `(row_clicked, chevron_clicked)`.
 fn draw_rail_row(

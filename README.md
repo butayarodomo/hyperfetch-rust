@@ -1,6 +1,6 @@
-# HyperFetch (Rust Edition)
+# Hyperfetch (Rust Edition)
 
-**HyperFetch** (`v1.3.0`) is a multi-segment HTTP download accelerator and manager for Windows written in Rust. It is a byte-compatible port of the original C#/.NET Framework HyperFetch architecture, preserving full JSON schema compatibility (`config.json`, `downloads.json`, and `*.hyperfetch.json`) while running natively via Tokio, `reqwest`, `rustls`, and `egui`/`eframe` (`wgpu`).
+**Hyperfetch** (`v1.3.0`) is a multi-segment HTTP download accelerator and manager for Windows written in Rust. It is a byte-compatible port of the original C#/.NET Framework Hyperfetch architecture, preserving full JSON schema compatibility (`config.json`, `downloads.json`, and `*.hyperfetch.json`) while running natively via Tokio, `reqwest`, `rustls`, and `egui`/`eframe` (`wgpu`).
 
 ---
 
@@ -22,7 +22,7 @@
   - Chrome/Edge Native Messaging host (`hf_host`) using 4-byte little-endian length-prefixed stdio framing.
 - **Single-File Windows Installer (`install`, `setup`)**
   - GUI Setup Wizard (`eframe`) plus headless CLI flags (`--silent`, `/S`, `--dir=<path>`, `--autostart`, `--uninstall`, `--pack-payload <zip>`, `--gen-icon`, `--capture-preview <file.jpeg>`).
-  - Embedded `payload.zip` support via `build.rs` and `HyperFetch.ico` PE resource embedding via MinGW `windres`.
+  - Embedded `payload.zip` support via `build.rs` and Option 4 (Hex Core) `Hyperfetch.ico` PE resource embedding via MinGW `windres`.
 
 ---
 
@@ -65,7 +65,7 @@ cargo build --release --locked
 bash scripts/build-rust.sh
 ```
 
-This runs a two-pass release build (generating `HyperFetch.ico` with `--gen-icon`, embedding `.rsrc` icons via `build.rs`, verifying icon resources with `objdump`, staging `dist-rust/` binaries, `extension/`, `HyperFetchHost.json`, and `HyperFetchExt.zip`).
+This runs a two-pass release build (generating `Hyperfetch.ico` with `--gen-icon`, embedding `.rsrc` icons via `build.rs`, verifying icon resources with `objdump`, staging `dist-rust/` binaries, `extension/`, `HyperFetchHost.json`, and `HyperFetchExt.zip`).
 
 To embed a fresh `payload.zip` into `setup` (`HyperFetch_Setup.exe`), pack the staged directory first and rebuild `setup`:
 

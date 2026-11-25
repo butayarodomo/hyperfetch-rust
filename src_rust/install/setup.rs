@@ -23,7 +23,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::extension::{install_and_register_all, RegistryRoot};
-use crate::install::icon::{write_extension_icons, write_multi_size_ico, ICO_SIBLING_NAME};
+use crate::install::icon::{write_extension_icons, write_multi_size_ico, ICO_FILE_NAME};
 use crate::install::payload::{extract_payload, pack_payload, PROTECTED_FILES};
 use crate::install::registry::{
     configure_autostart, read_install_location, register_uninstaller, should_keep_autostart,
@@ -51,7 +51,7 @@ pub const EXT_INSTALLER_EXE: &str = "HyperFetch_Extension_Installer.exe";
 /// Nama exe uninstaller (salinan biner `setup`).
 pub const UNINSTALLER_EXE: &str = "Uninstall_HyperFetch.exe";
 /// Nama ICO utama.
-pub const ICO_NAME: &str = "HyperFetch.ico";
+pub const ICO_NAME: &str = ICO_FILE_NAME;
 /// Nama zip paket extension (paritas `ZipFile.CreateFromDirectory(extDir, zipPath)`).
 pub const EXT_ZIP_NAME: &str = "HyperFetchExt.zip";
 /// Nama direktori extension di direktori instalasi.
@@ -69,7 +69,7 @@ pub const EXIT_CAPTURE_FAILED: i32 = 3;
 
 /// Panduan singkat (dicetak tanpa argumen; keluar 0).
 pub const HELP: &str = "\
-HyperFetch setup (Rust) — installer/uninstaller + utilitas payload & ikon.
+Hyperfetch setup (Rust) — installer/uninstaller + utilitas payload & ikon.
 
 Pemakaian:
   setup --silent [--dir=<path>] [--autostart]
@@ -80,12 +80,12 @@ Pemakaian:
   setup --uninstall [--silent] [--dir=<path>]
                                      Copot pemasangan (config.json/downloads.json dipertahankan)
   setup --pack-payload <zip>         Paketkan payload installer dari direktori exe ini
-  setup --gen-icon                   Tulis HyperFetch.ico + HyperFetch_ab_v2.ico + ikon extension
+  setup --gen-icon                   Tulis Hyperfetch.ico + ikon extension
   setup --capture-preview <berkas.jpeg>
                                      Render 1 berkas JPEG pratinjau (keluar 3 bila gagal)
 
 Exit code: 0 sukses, 2 kegagalan I/O fatal, 3 kegagalan --capture-preview.
-Tanpa argumen: bantuan ini, lalu keluar 0 (GUI installer C# tidak diport).
+Tanpa argumen: bantuan ini, lalu keluar 0.
 ";
 
 /// Perintah hasil penguraian argumen.
@@ -222,15 +222,15 @@ fn shortcut_root() -> Option<PathBuf> {
 /// Path `.lnk` Desktop: di dalam root test bila env diisi, selain itu Desktop pengguna.
 pub fn desktop_shortcut_path() -> PathBuf {
     match shortcut_root() {
-        Some(root) => root.join("Desktop").join("HyperFetch.lnk"),
+        Some(root) => root.join("Desktop").join("Hyperfetch.lnk"),
         None => desktop_lnk(),
     }
 }
 
-/// Direktori shortcut Start Menu (berisi `HyperFetch.lnk` + `Uninstall HyperFetch.lnk`).
+/// Direktori shortcut Start Menu (berisi `Hyperfetch.lnk` + `Uninstall Hyperfetch.lnk`).
 pub fn start_menu_root() -> PathBuf {
     match shortcut_root() {
-        Some(root) => root.join("Start Menu").join("HyperFetch"),
+        Some(root) => root.join("Start Menu").join("Hyperfetch"),
         None => start_menu_dir(),
     }
 }
@@ -281,8 +281,8 @@ pub fn run_pack_payload(out_zip: &Path) -> Result<Vec<String>, String> {
         .map_err(|e| format!("pack payload gagal: {e}"))
 }
 
-/// `--gen-icon`: tulis `HyperFetch.ico` + `HyperFetch_ab_v2.ico` + `extension/icons/icon*.png`
-/// di direktori exe (paritas `ExtensionInstallerProgram.cs:189-194`).
+/// `--gen-icon`: tulis `Hyperfetch.ico` + `extension/icons/icon*.png`
+/// di direktori exe.
 pub fn run_gen_icon() -> Result<Vec<PathBuf>, String> {
     let base = exe_dir()?;
     let ico = base.join(ICO_NAME);
@@ -290,7 +290,7 @@ pub fn run_gen_icon() -> Result<Vec<PathBuf>, String> {
     let icons = base.join(EXT_DIR).join("icons");
     write_extension_icons(&icons).map_err(|e| format!("tulis ikon {} gagal: {e}", icons.display()))?;
 
-    let mut written = vec![ico, base.join(ICO_SIBLING_NAME)];
+    let mut written = vec![ico];
     for size in crate::install::icon::EXTENSION_ICON_SIZES {
         written.push(icons.join(format!("icon{size}.png")));
     }
@@ -436,21 +436,24 @@ pub fn run_install(
     log.push(format!("Extracted {extracted} files to {}", install_dir.display()));
 
     let main_exe = install_dir.join(MAIN_EXE);
-    let sibling_icon = install_dir.join(ICO_SIBLING_NAME);
-    // Paritas `try { IconFactory.WriteMultiSizeIco(...) } catch { }`: kegagalan menulis ikon
-    // tidak menggagalkan install (payload sudah membawa kedua .ico).
-    let _ = write_multi_size_ico(&install_dir.join(ICO_NAME));
-    let icon_path = if sibling_icon.is_file() {
-        sibling_icon
-    } else {
-        install_dir.join(ICO_NAME)
-    };
+    let legacy_ab_ico = install_dir.join("HyperFetch_ab_v2.ico");
+    if legacy_ab_ico.is_file() {
+        let _ = fs::remove_file(&legacy_ab_ico);
+    }
+    let icon_path = install_dir.join(ICO_NAME);
+    let _ = write_multi_size_ico(&icon_path);
 
     let uninstaller = install_dir.join(UNINSTALLER_EXE);
     copy_self_to(&uninstaller)?;
 
     if options.desktop_shortcut {
         let lnk = desktop_shortcut_path();
+        if let Some(desk_dir) = lnk.parent() {
+            let legacy_lnk = desk_dir.join("HyperFetch.lnk");
+            if legacy_lnk.is_file() {
+                let _ = fs::remove_file(&legacy_lnk);
+            }
+        }
         create_shortcut(&lnk, &main_exe, install_dir, Some(&icon_path), APP_DESC)
             .map_err(|e| format!("shortcut Desktop {} gagal: {e}", lnk.display()))?;
         log.push(format!("Created Desktop shortcut: {}", lnk.display()));
@@ -458,11 +461,19 @@ pub fn run_install(
 
     if options.start_menu_shortcut {
         let menu = start_menu_root();
-        let sm_lnk = menu.join("HyperFetch.lnk");
+        let legacy_sm_lnk = menu.join("HyperFetch.lnk");
+        if legacy_sm_lnk.is_file() {
+            let _ = fs::remove_file(&legacy_sm_lnk);
+        }
+        let legacy_un_lnk = menu.join("Uninstall HyperFetch.lnk");
+        if legacy_un_lnk.is_file() {
+            let _ = fs::remove_file(&legacy_un_lnk);
+        }
+        let sm_lnk = menu.join("Hyperfetch.lnk");
         create_shortcut(&sm_lnk, &main_exe, install_dir, Some(&icon_path), APP_DESC)
             .map_err(|e| format!("shortcut Start Menu {} gagal: {e}", sm_lnk.display()))?;
         if uninstaller.is_file() {
-            let un_lnk = menu.join("Uninstall HyperFetch.lnk");
+            let un_lnk = menu.join("Uninstall Hyperfetch.lnk");
             create_shortcut(&un_lnk, &uninstaller, install_dir, Some(&icon_path), UNINSTALL_DESC)
                 .map_err(|e| format!("shortcut uninstaller {} gagal: {e}", un_lnk.display()))?;
         }
@@ -490,7 +501,7 @@ pub fn run_install(
     register_uninstaller(root, install_dir, &uninstaller, VERSION)
         .map_err(|e| format!("tulis key uninstall gagal: {e}"))?;
     notify_shell_icon_refresh();
-    log.push("[OK] HyperFetch installation completed.".to_string());
+    log.push("[OK] Hyperfetch installation completed.".to_string());
     Ok(log)
 }
 
@@ -602,7 +613,7 @@ pub fn run_uninstall(dir_hint: Option<&Path>, root: RegistryRoot) -> Result<Vec<
         log.push(format!("Removed {}", install_dir.display()));
     }
     notify_shell_icon_refresh();
-    log.push("[OK] HyperFetch uninstalled (config.json/downloads.json dipertahankan).".to_string());
+    log.push("[OK] Hyperfetch uninstalled (config.json/downloads.json dipertahankan).".to_string());
     Ok(log)
 }
 

@@ -1,4 +1,4 @@
-//! Ikon vektor (ABDM-style) + gradient pill raster-friendly lewat [`egui::Painter`].
+//! Ikon vektor + gradient pill raster-friendly lewat [`egui::Painter`].
 //!
 //! Semua primitif disusun dari garis, lingkaran, poligon, dan `egui::Mesh` berwarna vertex
 //! agar identik baik saat dirender GPU (`wgpu`) maupun rasterizer CPU (`gui::capture`).
@@ -101,7 +101,7 @@ pub fn paint_gradient_rounded_rect(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Pemetaan kategori item -> `(ikon_vektor, warna_aksen_halus)` ala ABDM.
+/// Pemetaan kategori item -> `(ikon_vektor, warna_aksen_halus)`.
 pub fn category_icon_and_tint(category: &str, p: &Palette) -> (&'static str, Color32) {
     match category {
         "All Downloads" => ("globe", p.accent_primary),
@@ -117,7 +117,7 @@ pub fn category_icon_and_tint(category: &str, p: &Palette) -> (&'static str, Col
     }
 }
 
-/// Label kategori ringkas untuk subjudul 2-baris kolom `Name` gaya ABDM.
+/// Label kategori ringkas untuk subjudul 2-baris kolom `Name`.
 pub fn file_category_label(category: &str) -> &str {
     match category {
         "Programs" => "Apps",

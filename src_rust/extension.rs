@@ -100,7 +100,7 @@ pub fn host_manifest_json(host_exe: &Path, fixed_id: &str, path_id: &str) -> Str
     format!(
         "{{\r\n  \"name\": \"{name}\",\r\n  \"description\": \"{desc}\",\r\n  \"path\": \"{exe}\",\r\n  \"type\": \"stdio\",\r\n  \"allowed_origins\": [\r\n    \"chrome-extension://{fixed}/\",\r\n    \"chrome-extension://{pathid}/\"\r\n  ]\r\n}}\r\n",
         name = NATIVE_HOST_NAME,
-        desc = "HyperFetch Native Messaging Host Bridge",
+        desc = "Hyperfetch Native Messaging Host Bridge",
         exe = escaped_exe,
         fixed = fixed_id,
         pathid = path_id,

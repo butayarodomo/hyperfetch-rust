@@ -50,7 +50,7 @@ struct ManagerInner {
     /// sebelum spawn ulang (dua runner pada `save_path` yang sama akan saling merusak).
     tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// Kanal konfirmasi opsional menuju UI: bila terpasang & `ask_before_capture` aktif,
-    /// `capture()` mengirim permintaan ke dialog konfirmasi ABDM alih-alih langsung unduh diam-diam.
+    /// `capture()` mengirim permintaan ke dialog konfirmasi alih-alih langsung unduh diam-diam.
     capture_prompt: Mutex<Option<mpsc::UnboundedSender<CaptureRequest>>>,
     ask_before_capture: AtomicBool,
 }
@@ -194,7 +194,7 @@ impl DownloadManager {
             items.iter().map(item_status_json).collect();
         serde_json::json!({
             "ok": true,
-            "app": "HyperFetch",
+            "app": "Hyperfetch",
             "version": env!("CARGO_PKG_VERSION"),
             "port": self.config.server_port,
             "speedLimitKbps": self.config.speed_limit_kbps,

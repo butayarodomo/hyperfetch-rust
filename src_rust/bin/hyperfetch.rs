@@ -34,7 +34,9 @@ use hyperfetch::limiter::GlobalSpeedLimiter;
 use hyperfetch::storage::StorageManager;
 
 fn main() {
-    platform::install_crash_hook("HyperFetch");
+    platform::install_crash_hook("Hyperfetch");
+    #[cfg(windows)]
+    set_app_user_model_id();
     // C# `Main(string[] args)` menerima args TANPA nama exe.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = parse_args(&args);
@@ -45,7 +47,7 @@ fn main() {
         match hyperfetch::gui::capture::capture_all(std::path::Path::new(&dir), &ctx) {
             Ok(files) => {
                 println!(
-                    "HyperFetch Rust {}: --capture-preview menulis {} berkas ke {}",
+                    "Hyperfetch Rust {}: --capture-preview menulis {} berkas ke {}",
                     env!("CARGO_PKG_VERSION"),
                     files.len(),
                     dir.display()
@@ -57,7 +59,7 @@ fn main() {
                 std::process::exit(0);
             }
             Err(err) => {
-                eprintln!("HyperFetch: --capture-preview gagal - {err}");
+                eprintln!("Hyperfetch: --capture-preview gagal - {err}");
                 let _ = std::io::stdout().flush();
                 std::process::exit(3);
             }
@@ -77,8 +79,19 @@ fn main() {
     // (4) instance pertama: GUI. `--tray`/`--hidden`/... = mulai tersembunyi.
     let hidden = parse_start_hidden(&args);
     if let Err(err) = run_gui(cli.url.clone(), hidden) {
-        eprintln!("HyperFetch: gagal menjalankan GUI - {err}");
+        eprintln!("Hyperfetch: gagal menjalankan GUI - {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+fn set_app_user_model_id() {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    let mut id: Vec<u16> = "Hyperfetch.DownloadManager.UI".encode_utf16().collect();
+    id.push(0);
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(id.as_ptr()));
     }
 }
 
@@ -209,7 +222,7 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
         Ok(handle) => handle,
         Err(err) => {
             eprintln!(
-                "HyperFetch: gagal memulai bridge di port {port} - port sedang dipakai atau tidak bisa dibind ({err})"
+                "Hyperfetch: gagal memulai bridge di port {port} - port sedang dipakai atau tidak bisa dibind ({err})"
             );
             std::process::exit(2);
         }
@@ -223,7 +236,7 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
         match start_tray(rgba, cfg.server_port) {
             Ok(rx) => Some(rx),
             Err(err) => {
-                eprintln!("HyperFetch: tray tidak tersedia - {err}");
+                eprintln!("Hyperfetch: tray tidak tersedia - {err}");
                 None
             }
         }
@@ -236,7 +249,7 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("HyperFetch")
+            .with_title("Hyperfetch")
             .with_icon(Arc::new(egui::IconData {
                 rgba: app_icon_rgba,
                 width: icon_w,
@@ -250,7 +263,7 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
     };
 
     eframe::run_native(
-        "HyperFetch",
+        "Hyperfetch",
         options,
         Box::new(move |cc| {
             platform::attach_wgpu_diagnostics(cc.wgpu_render_state.as_ref());

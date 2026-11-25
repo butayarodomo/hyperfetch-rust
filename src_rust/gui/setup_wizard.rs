@@ -1,4 +1,4 @@
-//! GUI Setup Wizard (gaya ABDM) untuk installer single-file `HyperFetch_Setup.exe` dan
+//! GUI Setup Wizard untuk installer single-file `HyperFetch_Setup.exe` dan
 //! `Uninstall_HyperFetch.exe`.
 //!
 //! Ketika dijalankan lewat double-click (tanpa argumen) atau dari Apps & Features Windows
@@ -239,9 +239,9 @@ impl SetupWizard {
                                 | Screen::Running { was_uninstall: true }
                                 | Screen::Done { was_uninstall: true, .. }
                         ) {
-                            "HyperFetch Uninstaller"
+                            "Hyperfetch Uninstaller"
                         } else {
-                            "HyperFetch Setup"
+                            "Hyperfetch Setup"
                         };
                         ui.label(
                             egui::RichText::new(title)
@@ -410,25 +410,25 @@ impl SetupWizard {
         ui.label(egui::RichText::new("OPTIONS").size(10.5).color(p.text_muted));
         ui.add_space(8.0);
 
-        abdm_checkbox(
+        hf_checkbox(
             ui,
             p,
             &mut self.desktop_shortcut,
-            "Create Desktop shortcut (HyperFetch.lnk)",
+            "Create Desktop shortcut (Hyperfetch.lnk)",
         );
-        abdm_checkbox(
+        hf_checkbox(
             ui,
             p,
             &mut self.start_menu_shortcut,
             "Create Start Menu shortcuts (App & Uninstaller)",
         );
-        abdm_checkbox(
+        hf_checkbox(
             ui,
             p,
             &mut self.register_browser,
             "Register browser native bridge host (Chrome, Edge, Brave)",
         );
-        abdm_checkbox(
+        hf_checkbox(
             ui,
             p,
             &mut self.autostart,
@@ -461,7 +461,7 @@ impl SetupWizard {
             .clone()
             .unwrap_or_else(|| PathBuf::from(self.install_dir_text.trim()));
         ui.label(
-            egui::RichText::new("Remove HyperFetch from this computer?")
+            egui::RichText::new("Remove Hyperfetch from this computer?")
                 .size(15.0)
                 .strong()
                 .color(p.text_primary),
@@ -476,7 +476,7 @@ impl SetupWizard {
         ui.add_space(12.0);
         ui.label(
             egui::RichText::new(
-                "• Running HyperFetch processes in this folder will be stopped.\n\
+                "• Running Hyperfetch processes in this folder will be stopped.\n\
                  • Program binaries, shortcuts, and browser native host keys will be removed.\n\
                  • Your queue (downloads.json) and settings (config.json) will be kept intact.",
             )
@@ -487,9 +487,9 @@ impl SetupWizard {
 
     fn draw_running(&self, ui: &mut egui::Ui, p: &theme::Palette, was_uninstall: bool) {
         let title = if was_uninstall {
-            "Uninstalling HyperFetch..."
+            "Uninstalling Hyperfetch..."
         } else {
-            "Installing HyperFetch..."
+            "Installing Hyperfetch..."
         };
         ui.label(
             egui::RichText::new(title)
@@ -543,8 +543,8 @@ impl SetupWizard {
                 if ok { p.accent_success } else { p.accent_danger },
             );
             let headline = match (ok, was_uninstall) {
-                (true, false) => "HyperFetch installed successfully!",
-                (true, true) => "HyperFetch uninstalled successfully.",
+                (true, false) => "Hyperfetch installed successfully!",
+                (true, true) => "Hyperfetch uninstalled successfully.",
                 (false, false) => "Installation failed",
                 (false, true) => "Uninstall encountered an error",
             };
@@ -648,7 +648,7 @@ impl SetupWizard {
                     });
                 });
             ui.add_space(6.0);
-            abdm_checkbox(ui, p, &mut self.launch_after_finish, "Launch HyperFetch now");
+            hf_checkbox(ui, p, &mut self.launch_after_finish, "Launch Hyperfetch now");
         }
     }
 
@@ -660,7 +660,7 @@ impl SetupWizard {
                     Screen::InstallConfig => {
                         let can_install = self.payload.is_some()
                             && !self.install_dir_text.trim().is_empty();
-                        if gradient_action_button(ui, p, "Install HyperFetch", can_install)
+                        if gradient_action_button(ui, p, "Install Hyperfetch", can_install)
                             .clicked()
                             && can_install
                         {
@@ -759,7 +759,7 @@ impl SetupWizard {
     }
 }
 
-fn abdm_checkbox(ui: &mut egui::Ui, p: &theme::Palette, checked: &mut bool, label: &str) {
+fn hf_checkbox(ui: &mut egui::Ui, p: &theme::Palette, checked: &mut bool, label: &str) {
     let w = ui.available_width().max(180.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
     if resp.clicked() {
@@ -937,6 +937,20 @@ mod tests {
         }
     }
 
+    /// Runs one headless frame and discards texture deltas: epaint panics when a
+    /// `TexturesDelta` with unapplied deltas is dropped, and tests have no renderer.
+    fn run_frame(
+        ctx: &egui::Context,
+        raw: egui::RawInput,
+        wizard: &mut SetupWizard,
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(raw, |ui| {
+            wizard.draw_in(ui);
+        });
+        out.textures_delta.clear();
+        out
+    }
+
     #[test]
     fn wizard_renders_headless_without_panic() {
         let ctx = egui::Context::default();
@@ -948,9 +962,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let out = ctx.run_ui(raw, |ui| {
-            wizard.draw_in(ui);
-        });
+        let out = run_frame(&ctx, raw, &mut wizard);
         assert!(!out.shapes.is_empty(), "wizard harus merender shape egui");
     }
 
@@ -966,9 +978,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut wizard = SetupWizard::new(Some(b"dummy-payload"), WizardMode::Install);
-        let out_cfg = ctx.run_ui(raw.clone(), |ui| {
-            wizard.draw_in(ui);
-        });
+        let out_cfg = run_frame(&ctx, raw.clone(), &mut wizard);
         let max_y_cfg = out_cfg
             .shapes
             .iter()
@@ -979,12 +989,10 @@ mod tests {
             "InstallConfig meluap ke luar 480px: max_y={max_y_cfg}"
         );
 
-        // Uji klik pada tombol "Install HyperFetch" di footer kanan bawah tidak tertutup header.
+        // Uji klik pada tombol "Install Hyperfetch" di footer kanan bawah tidak tertutup header.
         let ctx_click = egui::Context::default();
         let mut clicked = SetupWizard::new(Some(b"dummy-payload"), WizardMode::Install);
-        let _ = ctx_click.run_ui(raw.clone(), |ui| {
-            clicked.draw_in(ui);
-        });
+        let _ = run_frame(&ctx_click, raw.clone(), &mut clicked);
         let mut click_raw = raw.clone();
         let install_pos = Pos2::new(WIZARD_SIZE.0 - 90.0, WIZARD_SIZE.1 - 36.0);
         click_raw.events = vec![
@@ -1002,12 +1010,10 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ];
-        let _ = ctx_click.run_ui(click_raw, |ui| {
-            clicked.draw_in(ui);
-        });
+        let _ = run_frame(&ctx_click, click_raw, &mut clicked);
         assert!(
             !matches!(clicked.screen, Screen::InstallConfig),
-            "Tombol Install HyperFetch di kanan bawah harus bisa diklik"
+            "Tombol Install Hyperfetch di kanan bawah harus bisa diklik"
         );
 
         let ctx_done = egui::Context::default();
@@ -1020,9 +1026,7 @@ mod tests {
             "Extracted HyperFetch.exe".to_string(),
             "Registered browser native bridge host".to_string(),
         ];
-        let out_done = ctx_done.run_ui(raw, |ui| {
-            done_wizard.draw_in(ui);
-        });
+        let out_done = run_frame(&ctx_done, raw, &mut done_wizard);
         let max_y_done = out_done
             .shapes
             .iter()
