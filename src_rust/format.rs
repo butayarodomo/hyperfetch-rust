@@ -1,0 +1,398 @@
+//! Port Rust dari `FormatUtils` C# (`src/Models.cs:412-507`) plus helper nama file
+//! dari `DownloadEngine.cs` (`ParseContentDispositionFileName`, `ExtractFileNameFromUri`,
+//! `EnsureUniquePath`). Semua format angka menghasilkan string yang identik dengan C#
+//! (culture-invariant: selalu titik desimal, tanpa pemisah ribuan).
+
+use std::path::{Path, PathBuf};
+use url::Url;
+
+/// Format byte persis seperti `FormatUtils.FormatBytes`:
+/// `-1` -> `"Unknown"`, `0` -> `"0 B"`, indeks unit 0 tanpa desimal (`"999 B"`),
+/// selain itu 2 desimal dengan titik (`"1.00 KB"`, `"1.00 MB"`).
+pub fn format_bytes(bytes: i64) -> String {
+    if bytes < 0 {
+        return "Unknown".to_string();
+    }
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    // `{:.2}` Rust selalu memakai titik (tidak lokal) — sama dengan C# culture-invariant.
+    if idx == 0 {
+        format!("{:.0} {}", val, UNITS[idx])
+    } else {
+        format!("{:.2} {}", val, UNITS[idx])
+    }
+}
+
+/// `FormatUtils.FormatSpeed`: `<= 0.1` -> `"-"`, selain itu `FormatBytes((long)bps) + "/s"`.
+pub fn format_speed(bps: f64) -> String {
+    if bps <= 0.1 {
+        return "-".to_string();
+    }
+    format!("{}/s", format_bytes(bps as i64))
+}
+
+/// `FormatUtils.FormatSpeedLimitShort`: `<=0` -> `"Unlimited"`; kelipatan 1024 bulat ->
+/// `"N MB/s"` tanpa desimal; `>=1024` lain -> 1 desimal; selain itu `"N KB/s"`.
+pub fn format_speed_limit_short(kbps: i32) -> String {
+    if kbps <= 0 {
+        return "Unlimited".to_string();
+    }
+    if kbps >= 1024 && kbps % 1024 == 0 {
+        return format!("{} MB/s", kbps / 1024);
+    }
+    if kbps >= 1024 {
+        return format!("{:.1} MB/s", kbps as f64 / 1024.0);
+    }
+    format!("{} KB/s", kbps)
+}
+
+/// `FormatUtils.FormatSpeedButtonLabel`.
+pub fn format_speed_button_label(kbps: i32) -> String {
+    if kbps <= 0 {
+        "Speed: Unlimited".to_string()
+    } else {
+        format!("Speed: {}", format_speed_limit_short(kbps))
+    }
+}
+
+/// `FormatUtils.FormatEta`: `remaining <= 0` -> `"0s"`, `speed <= 1.0` -> `"--"`,
+/// lalu bentuk persis `"{s} sec"`, `"{m} min {s} sec"`, `"{h} hr {m} min"`.
+pub fn format_eta(remaining_bytes: i64, speed_bps: f64) -> String {
+    if remaining_bytes <= 0 {
+        return "0s".to_string();
+    }
+    if speed_bps <= 1.0 {
+        return "--".to_string();
+    }
+    let sec = (remaining_bytes as f64 / speed_bps) as i64;
+    if sec < 60 {
+        return format!("{} sec", sec);
+    }
+    if sec < 3600 {
+        return format!("{} min {} sec", sec / 60, sec % 60);
+    }
+    format!("{} hr {} min", sec / 3600, (sec % 3600) / 60)
+}
+
+/// `FormatUtils.FormatRelativeAddedTime` C# (`MainForm.cs:979-990`): waktu relatif dari
+/// `added_at` terhadap sekarang. `Just now` bila < 1 menit; `N mins ago` (< 1 jam);
+/// `N hours ago` (< 24 jam); `N days ago` (< 30 hari); selain itu potongan `yyyy-MM-dd`.
+///
+/// `stamp` adalah bentuk yang ditulis `DownloadItem.added_at`
+/// (`yyyy-MM-dd HH:mm:ss` waktu lokal) atau `CompletedAt`. Stamp kosong → `Just now`
+/// (paritas `string.IsNullOrEmpty`); stamp yang tidak bisa di-parse dikembalikan apa adanya
+/// (paritas `DateTime.TryParse` gagal → `addedAt`). Parser manual via `chrono` (dependensi
+/// yang sudah ada) — tanpa menambah crate baru.
+pub fn format_relative_added_time(stamp: &str) -> String {
+    if stamp.is_empty() {
+        return "Just now".to_string();
+    }
+    let dt = match chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S") {
+        Ok(d) => d,
+        Err(_) => return stamp.to_string(),
+    };
+    let diff = chrono::Local::now().naive_local() - dt;
+    if diff.num_seconds() < 60 {
+        return "Just now".to_string();
+    }
+    if diff.num_minutes() < 60 {
+        return format!("{} mins ago", diff.num_minutes());
+    }
+    if diff.num_hours() < 24 {
+        return format!("{} hours ago", diff.num_hours());
+    }
+    if diff.num_days() < 30 {
+        return format!("{} days ago", diff.num_days());
+    }
+    dt.format("%Y-%m-%d").to_string()
+}
+
+fn extension_of(file_name: &str) -> &str {
+    // Setara `Path.GetExtension`: komponen terakhir path, lalu dari titik terakhir.
+    let last = file_name
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("");
+    match last.rfind('.') {
+        Some(i) => &last[i..],
+        None => "",
+    }
+}
+
+/// `FormatUtils.GetCategory` — tabel ekstensi identik (case-insensitive).
+pub fn category_of(file_name: &str) -> &'static str {
+    let ext = extension_of(file_name);
+    if ext.is_empty() {
+        return "General";
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        ".zip" | ".rar" | ".7z" | ".tar" | ".gz" | ".bz2" | ".xz" | ".zst" | ".tgz" | ".cab"
+        | ".arj" | ".lzh" => "Compressed",
+        ".exe" | ".msi" | ".msu" | ".apk" | ".dmg" | ".iso" | ".img" | ".bin" | ".bat"
+        | ".cmd" => "Programs",
+        ".mp4" | ".mkv" | ".avi" | ".mov" | ".wmv" | ".flv" | ".webm" | ".m4v" | ".mpg"
+        | ".mpeg" | ".3gp" | ".ts" => "Video",
+        ".mp3" | ".flac" | ".wav" | ".aac" | ".ogg" | ".wma" | ".m4a" | ".opus" => "Music",
+        ".pdf" | ".doc" | ".docx" | ".xls" | ".xlsx" | ".ppt" | ".pptx" | ".txt" | ".epub"
+        | ".csv" | ".chm" => "Documents",
+        _ => "General",
+    }
+}
+
+/// `FormatUtils.SanitizeFileName`: ganti karakter ilegal Windows
+/// (`<>:"/\|?*` + karakter kontrol `< 0x20`) dengan `_`, trim, fallback `"download.bin"`.
+pub fn sanitize_file_name(name: &str) -> String {
+    if name.trim().is_empty() {
+        return "download.bin".to_string();
+    }
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        let invalid = c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        out.push(if invalid { '_' } else { c });
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "download.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Meniru `DownloadEngine.EnsureUniquePath(candidatePath, currentPath)` (paritas C#):
+///   1. kalau `Some(current)` ada dan sama dengan `path` secara case-insensitive
+///      (`OrdinalIgnoreCase`) -> kembalikan `path` apa adanya, tanpa cek eksistensi.
+///      Ini kasus resume: file parsial yang sudah ada tetap dipakai, tidak di-rename.
+///   2. kalau `path` tidak ada di disk -> `path`.
+///   3. kalau ada -> `"{stem} ({i}){ext}"` pertama yang belum ada, `i` dari 1 sampai `i < 1000`.
+///   4. semua terpakai -> `path` apa adanya.
+/// (Catatan: brief menulis contoh `(2)`, `(3)`; kode C# memakai `i = 1` sehingga
+/// kandidat pertama adalah `(1)`. Port mengikuti C# — lihat task-3-report.md.)
+pub fn ensure_unique_path(path: &Path, current: Option<&Path>) -> PathBuf {
+    if let Some(cur) = current {
+        if paths_eq_ignore_case(path, cur) {
+            return path.to_path_buf();
+        }
+    }
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let (stem, ext) = match fname.rfind('.') {
+        Some(i) if i > 0 => (fname[..i].to_string(), fname[i..].to_string()),
+        _ => (fname, String::new()),
+    };
+    let dir = path.parent();
+    for i in 1..1000 {
+        let cand_name = format!("{} ({}){}", stem, i, ext);
+        let cand = match dir {
+            Some(d) => d.join(&cand_name),
+            None => PathBuf::from(&cand_name),
+        };
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Perbandingan path case-insensitive meniru `string.Equals(..., StringComparison.OrdinalIgnoreCase)`.
+/// (`OrdinalIgnoreCase` penuh Unicode; di sini ASCII-case-fold, cukup untuk nama file praktis.)
+fn paths_eq_ignore_case(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .as_ref()
+        .eq_ignore_ascii_case(b.to_string_lossy().as_ref())
+}
+
+/// `DownloadRunner.ExtractFileNameFromUri`: percent-decode `AbsolutePath`, ambil komponen
+/// terakhir, lalu `sanitize_file_name`; gagal/kosong -> `"download.bin"`.
+pub fn extract_file_name_from_uri(uri: &Url) -> String {
+    let path = percent_decode_utf8(uri.path());
+    let name = path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("");
+    if !name.trim().is_empty() && name != "/" {
+        return sanitize_file_name(name);
+    }
+    "download.bin".to_string()
+}
+
+/// Meniru `DownloadRunner.ParseContentDispositionFileName` (regex C#):
+///   1. `filename*=UTF-8''<percent-encoded>` (marker tidak case-sensitive) -> decode `%XX` + UTF-8.
+///   2. `filename="<quoted>"` -> nilai di-trim.
+///   3. `filename=<bare>` -> di-trim `"`/spasi.
+/// `"inline"` tanpa `filename` -> `None`. Charset non-UTF-8 pada `filename*` juga `None`
+/// (paritas regex C# yang hanya mengenali `UTF-8''`).
+pub fn file_name_from_content_disposition(cd: &str) -> Option<String> {
+    if cd.trim().is_empty() {
+        return None;
+    }
+    // `to_ascii_lowercase` hanya mengubah A-Z dan mempertahankan offset byte, jadi index
+    // di `lower` valid untuk `cd` aslinya.
+    let lower = cd.to_ascii_lowercase();
+    if let Some(v) = scan_filename_star_utf8(cd, &lower) {
+        return Some(v);
+    }
+    if let Some(v) = scan_filename_quoted(cd, &lower) {
+        return Some(v);
+    }
+    scan_filename_bare(cd, &lower)
+}
+
+const NEEDLE: &[u8] = b"filename";
+
+fn filename_occurrences(lower: &str) -> Vec<usize> {
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + NEEDLE.len() <= bytes.len() {
+        if &bytes[i..i + NEEDLE.len()] == NEEDLE {
+            out.push(i);
+            i += NEEDLE.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && is_ws(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn scan_filename_star_utf8(cd: &str, lower: &str) -> Option<String> {
+    let lb = lower.as_bytes();
+    let ob = cd.as_bytes();
+    for pos in filename_occurrences(lower) {
+        let mut i = pos + NEEDLE.len();
+        i = skip_ws(lb, i);
+        if i >= lb.len() || lb[i] != b'*' {
+            continue;
+        }
+        i += 1;
+        i = skip_ws(lb, i);
+        if i >= lb.len() || lb[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        i = skip_ws(lb, i);
+        let marker: &[u8] = b"utf-8''";
+        if i + marker.len() > lb.len() || &lb[i..i + marker.len()] != marker {
+            continue;
+        }
+        i += marker.len();
+        let start = i;
+        let mut j = i;
+        while j < ob.len() && ob[j] != b';' {
+            j += 1;
+        }
+        if j == start {
+            continue; // `[^;]+` butuh >= 1 karakter
+        }
+        let raw = cd[start..j].trim_matches(|c| c == '"' || c == ' ');
+        return Some(percent_decode_utf8(raw));
+    }
+    None
+}
+
+fn scan_filename_quoted(cd: &str, lower: &str) -> Option<String> {
+    let lb = lower.as_bytes();
+    let ob = cd.as_bytes();
+    for pos in filename_occurrences(lower) {
+        let mut i = pos + NEEDLE.len();
+        i = skip_ws(lb, i);
+        if i >= lb.len() || lb[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        i = skip_ws(lb, i);
+        if i >= lb.len() || lb[i] != b'"' {
+            continue;
+        }
+        i += 1;
+        let start = i;
+        let mut j = i;
+        while j < ob.len() && ob[j] != b'"' {
+            j += 1;
+        }
+        if j >= ob.len() || j == start {
+            continue; // tanpa kutip penutup / kosong (`[^"]+`)
+        }
+        return Some(cd[start..j].trim().to_string());
+    }
+    None
+}
+
+fn scan_filename_bare(cd: &str, lower: &str) -> Option<String> {
+    let lb = lower.as_bytes();
+    let ob = cd.as_bytes();
+    for pos in filename_occurrences(lower) {
+        let mut i = pos + NEEDLE.len();
+        i = skip_ws(lb, i);
+        if i >= lb.len() || lb[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        i = skip_ws(lb, i);
+        let start = i;
+        let mut j = i;
+        while j < ob.len() && ob[j] != b';' {
+            j += 1;
+        }
+        if j == start {
+            continue;
+        }
+        return Some(
+            cd[start..j]
+                .trim_matches(|c| c == '"' || c == ' ')
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode `%XX` -> byte lalu UTF-8 lossy (meniru `Uri.UnescapeDataString` + pemakaian UTF-8).
+/// `+` TIDAK diartikan spasi (bukan form-encoding).
+fn percent_decode_utf8(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+

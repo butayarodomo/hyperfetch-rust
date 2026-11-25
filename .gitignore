@@ -1,0 +1,11 @@
+target/
+dist-rust/
+payload.zip
+HyperFetch.ico
+HyperFetch_ab_v2.ico
+HyperFetchExt.zip
+HyperFetchHost.json
+*.exe
+*.pdb
+__pycache__/
+*.pyc

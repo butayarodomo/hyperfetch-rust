@@ -1,0 +1,2230 @@
+//! Root egui HyperFetch — layout dashboard, interaksi toolbar/rail/tabel, dialog, window
+//! progress per item, polling tray, dan mode `--tray` (dashboard tersembunyi).
+//!
+//! Sumber kebenaran = kode C# (baca saja):
+//! - layout: `src/MainForm.cs:204-427` (header 48, rail 224, toolbar 56, footer 36, tabel 8 kolom)
+//! - tombol toolbar: `:291-309`; kategori rail: `:244-255`; footer: `:332-370`, `:1089-1099`
+//! - menu tray: `:568-595` (lihat `gui::tray`); `--tray`: `Models.cs:98-131`
+//!
+//! **Kontrak uji:** semua aturan yang bisa dibuktikan tanpa GPU hidup sebagai state murni
+//! ([`ShellState`], [`Layout`], daftar konstanta) dan diuji di `tests_rust/suite.rs` mod
+//! `gui_app`. Fungsi yang menyentuh `egui` hanya wajib kompilasi; test **tidak** menjalankan
+//! window/loop.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc as tokio_mpsc;
+
+use crate::app::manager::{CaptureRequest, DownloadManager};
+use crate::format::{
+    format_bytes, format_speed, format_speed_button_label, format_speed_limit_short,
+};
+use crate::gui::tray::{set_tooltip, tooltip_text_detailed, TrayCommand};
+use crate::gui::viewmodel::{self, parse_start_hidden, PopupState, RowEvent, UiState};
+use crate::gui::{dialogs, icon, icons, table, task_window, theme, widgets};
+use crate::limiter::GlobalSpeedLimiter;
+use crate::models::{status, AppConfig, DownloadItem};
+
+/// Ukuran window utama (px logis), paritas `MainForm` client area 1180x700.
+pub const WINDOW_SIZE: (f32, f32) = (1180.0, 700.0);
+/// Tinggi `topMenuBar` C# (`MainForm.cs:204-228`).
+pub const HEADER_HEIGHT: f32 = 48.0;
+/// Lebar rail kategori C# (`MainForm.cs:226`: `rail.Width = 224`).
+pub const RAIL_WIDTH: f32 = 224.0;
+/// Tinggi `actionToolbar` C# (`MainForm.cs:291`).
+pub const TOOLBAR_HEIGHT: f32 = 56.0;
+/// Tinggi footer status C# (`MainForm.cs:332`).
+pub const FOOTER_HEIGHT: f32 = 36.0;
+
+/// Jarak teks kanan footer dari tepi jendela. Tanpa ini teks laju mepet tepi (~x1172 dari 1180)
+/// dan bisa terpotong saat nilainya lebih panjang (mis. `12.75 MB/s`).
+pub const FOOTER_RIGHT_PAD: f32 = 12.0;
+
+/// Kategori rail persis `_lstCategories.SetCategories` (`MainForm.cs:244-255`).
+pub const CATEGORIES: [&str; 9] = [
+    "All Downloads",
+    "Programs",
+    "Music",
+    "Video",
+    "Documents",
+    "Compressed",
+    "General",
+    "Finished",
+    "Unfinished",
+];
+
+/// Preset speed limiter; satu sumber dengan menu tray (`MainForm.cs:581`).
+pub use crate::gui::tray::SPEED_PRESETS_KBPS;
+
+/// Label tombol toolbar berurutan (paritas `MainForm.cs:291-309`).
+pub const TOOLBAR_BUTTONS: [&str; 6] = [
+    "Add URL",
+    "Start Queue",
+    "Stop Queue",
+    "Stop All",
+    "Open Folder",
+    "Settings",
+];
+
+/// Label + id ikon internal tiap tombol toolbar. Ikon digambar sederhana (bintang/garis)
+/// karena `IconFactory.cs` tidak diporting penuh; bentuk tidak diuji.
+pub fn toolbar_buttons() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Add URL", "add"),
+        ("Start Queue", "play"),
+        ("Stop Queue", "stop"),
+        ("Stop All", "stop"),
+        ("Open Folder", "queues"),
+        ("Settings", "settings"),
+    ]
+}
+
+/// Panel dashboard dalam urutan dock C#: header (Top), rail (Left), lalu workspace
+/// (Fill) yang berisi toolbar (Top) → tabel (Fill) → footer (Bottom).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    Header,
+    Rail,
+    Toolbar,
+    Table,
+    Footer,
+}
+
+/// Urutan panel (dokumentasi + dipakai test). Nilainya **wajib** sama dengan urutan
+/// penambahan kontrol C# (`this.Controls.Add(workspace)`, `rail`, `topMenuBar`).
+pub const PANEL_ORDER: [Panel; 5] = [
+    Panel::Header,
+    Panel::Rail,
+    Panel::Toolbar,
+    Panel::Table,
+    Panel::Footer,
+];
+
+/// Geometri layout yang bisa di-assert tanpa GPU.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Layout {
+    pub window: (f32, f32),
+    pub header_height: f32,
+    pub rail_width: f32,
+    pub toolbar_height: f32,
+    pub footer_height: f32,
+    pub order: [Panel; 5],
+}
+
+impl Layout {
+    /// Nilai persis dari `MainForm.cs` (tanpa rail 188: rail C# 224, `:226`).
+    pub const fn csharp() -> Self {
+        Self {
+            window: WINDOW_SIZE,
+            header_height: HEADER_HEIGHT,
+            rail_width: RAIL_WIDTH,
+            toolbar_height: TOOLBAR_HEIGHT,
+            footer_height: FOOTER_HEIGHT,
+            order: PANEL_ORDER,
+        }
+    }
+}
+
+/// Layout aktif.
+pub const LAYOUT: Layout = Layout::csharp();
+
+/// Efek samping yang perlu dijalankan di luar state murni (egui viewport / manager / limiter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TrayEffect {
+    /// Tampilkan + fokus window dashboard (`RestoreFromTray`, C# `:611-619`).
+    pub restore_window: bool,
+    /// Kirim `pauseall` ke manager (`PauseAll`, `:578`).
+    pub pause_all: bool,
+    /// Terapkan batas kecepatan ke `GlobalSpeedLimiter` (`ApplySpeedLimit`, `:580-588`).
+    pub set_speed_limit: Option<u32>,
+    /// Pasang palet hasil toggle (`ApplyThemeMode`, `:590-593`).
+    pub apply_theme: bool,
+    /// Tutup aplikasi (`ExitApplication`, `:595`).
+    pub exit: bool,
+}
+
+/// State UI murni yang dipakai baik oleh [`HyperFetchApp`] maupun test headless.
+pub struct ShellState {
+    pub ui: UiState,
+    /// `"Dark"` / `"Light"` — paritas `DarkTheme.IsLightMode`.
+    pub theme_mode: String,
+    /// Batas kecepatan KB/s aktif (0 = tanpa batas).
+    pub speed_limit_kbps: u32,
+    /// Dialog Add URL sedang terbuka.
+    pub add_url_dialog: bool,
+    /// Dialog Settings sedang terbuka.
+    pub options_dialog: bool,
+    /// Dialog panduan instalasi Chrome Extension sedang terbuka.
+    pub extension_dialog: bool,
+    /// Dialog Speed Limiter Custom sedang terbuka.
+    pub custom_speed_dialog: bool,
+    /// `ExitApplication` diminta.
+    pub exit_requested: bool,
+}
+
+impl ShellState {
+    /// State awal. `hidden` = `--tray`/`--hidden`/... (`parse_start_hidden`): dashboard tidak
+    /// terlihat, tetapi tray + loop tetap hidup.
+    pub fn new(hidden: bool) -> Self {
+        let mut ui = UiState::new();
+        ui.set_dashboard_visible(!hidden);
+        let theme_mode = if theme::is_light() { "Light" } else { "Dark" }.to_string();
+        Self {
+            ui,
+            theme_mode,
+            speed_limit_kbps: 0,
+            add_url_dialog: false,
+            options_dialog: false,
+            extension_dialog: false,
+            custom_speed_dialog: false,
+            exit_requested: false,
+        }
+    }
+
+    /// Terapkan [`TrayCommand`] ke state murni dan kembalikan efek yang perlu dieksekusi
+    /// pemanggil. Ini pengganti closure egui supaya pemetaan bisa diuji tanpa GPU.
+    pub fn handle(&mut self, command: TrayCommand) -> TrayEffect {
+        let mut effect = TrayEffect::default();
+        match command {
+            TrayCommand::OpenDashboard => {
+                self.ui.set_dashboard_visible(true);
+                effect.restore_window = true;
+            }
+            TrayCommand::AddUrl => {
+                // C#: `RestoreFromTray(); ShowAddUrlDialog();` (`:573-577`).
+                self.ui.set_dashboard_visible(true);
+                self.add_url_dialog = true;
+                effect.restore_window = true;
+            }
+            TrayCommand::PauseAll => {
+                effect.pause_all = true;
+            }
+            TrayCommand::SetSpeedLimit(cap) => {
+                self.speed_limit_kbps = cap;
+                effect.set_speed_limit = Some(cap);
+            }
+            TrayCommand::ToggleTheme => {
+                self.theme_mode = if self.theme_mode.eq_ignore_ascii_case("Light") {
+                    "Dark".to_string()
+                } else {
+                    "Light".to_string()
+                };
+                effect.apply_theme = true;
+            }
+            TrayCommand::Exit => {
+                self.exit_requested = true;
+                effect.exit = true;
+            }
+        }
+        effect
+    }
+
+    /// Tangani permintaan close window dari OS (tombol X / Alt+F4): jika keluar eksplisit
+    /// belum diminta (`!exit_requested`), sembunyikan dashboard ke tray (`true`); jika
+    /// `Exit HyperFetch` sudah diminta, izinkan window menutup (`false`).
+    pub fn handle_window_close_requested(&mut self) -> bool {
+        if self.exit_requested {
+            return false;
+        }
+        self.ui.dashboard_hidden();
+        true
+    }
+}
+
+/// Parse input custom speed limit (`KB/s` atau `MB/s`, menerima `.` atau `,` desimal)
+/// ke bilangan bulat `KB/s` dijepit `0..=MAX_SPEED_LIMIT_KBPS`.
+pub fn parse_custom_speed_kbps(raw: &str, use_mbps: bool) -> Result<u32, String> {
+    let normalized = raw.trim().replace(',', ".");
+    if normalized.is_empty() {
+        return Err("Enter a speed limit (0 = Unlimited).".to_string());
+    }
+    let val: f64 = normalized
+        .parse()
+        .map_err(|_| "Invalid number — enter a value such as 512 or 2.5.".to_string())?;
+    if !val.is_finite() || val < 0.0 {
+        return Err("Speed limit cannot be negative.".to_string());
+    }
+    if val == 0.0 {
+        return Ok(0);
+    }
+    let kbps = if use_mbps { val * 1024.0 } else { val };
+    let rounded = kbps.round();
+    if !rounded.is_finite() || rounded >= dialogs::MAX_SPEED_LIMIT_KBPS as f64 {
+        return Ok(dialogs::MAX_SPEED_LIMIT_KBPS as u32);
+    }
+    Ok((rounded as u32).max(1))
+}
+
+/// State awal dari argumen command line — `--tray`/`--hidden`/... menyembunyikan dashboard
+/// (`parse_start_hidden`, `Models.cs:98-131`).
+pub fn initial_state(args: &[String]) -> ShellState {
+    ShellState::new(parse_start_hidden(args))
+}
+
+/// Teks footer `≣ N   ↓ speed` — paritas `MainForm.cs:1089-1099`: laju hanya ditampilkan bila
+/// ada unduhan berjalan, selain itu `"0.00 MB/s"`; `N` = jumlah seluruh item queue.
+pub fn footer_label(total_items: usize, active: usize, total_speed_bps: f64) -> String {
+    let speed = if active > 0 {
+        format_speed(total_speed_bps)
+    } else {
+        "0.00 MB/s".to_string()
+    };
+    format!("≣ {total_items}   ↓ {speed}")
+}
+
+enum PopupCommand {
+    TogglePauseResume(String),
+    OpenAction(String, viewmodel::OpenKind),
+    CloseTask(String),
+    SetPartInfo(String, bool),
+    ShowDetails(String),
+    ConfirmCapture {
+        capture_id: u64,
+        form: Box<dialogs::CaptureConfirmForm>,
+        start_now: bool,
+    },
+    CancelCapture(u64),
+}
+
+struct CaptureModalEntry {
+    id: u64,
+    form: dialogs::CaptureConfirmForm,
+}
+
+#[derive(Default)]
+struct PopupBridge {
+    items: HashMap<String, DownloadItem>,
+    popups: HashMap<String, PopupState>,
+    captures: HashMap<u64, dialogs::CaptureConfirmForm>,
+    capture_centers: HashMap<u64, egui::Pos2>,
+    task_centers: HashMap<String, egui::Pos2>,
+    commands: Vec<PopupCommand>,
+}
+
+/// Root aplikasi: manager + state murni + receiver tray.
+pub struct HyperFetchApp {
+    manager: Arc<DownloadManager>,
+    shell: ShellState,
+    config: AppConfig,
+    port: i32,
+    tray_rx: Option<Receiver<TrayCommand>>,
+    last_refresh: Instant,
+    add_form: dialogs::AddUrlForm,
+    options_form: dialogs::OptionsForm,
+    /// Preferensi `AskBeforeCapture` sementara pada dialog Settings.
+    options_ask_capture: bool,
+    /// Item yang window progress-nya dibuka (double-click baris / capture / menu).
+    open_windows: HashSet<String>,
+    /// Penerima request konfirmasi capture dari Chrome / bridge.
+    capture_rx: tokio_mpsc::UnboundedReceiver<CaptureRequest>,
+    /// ID item yang sudah pernah dilihat (mencegah popup terbuka ulang untuk antrean lama).
+    known_ids: HashSet<String>,
+    /// Status terakhir per item untuk mendeteksi transisi -> `Completed`.
+    last_statuses: HashMap<String, String>,
+    /// Daftar popup konfirmasi capture "New Download" yang menunggu pilihan user.
+    pending_captures: Vec<CaptureModalEntry>,
+    next_capture_id: u64,
+    /// Jembatan sinkronisasi ke deferred native OS popup viewports.
+    popup_bridge: Arc<Mutex<PopupBridge>>,
+    /// ID popup yang baru dibuka saat dashboard tersembunyi -> bangunkan root frame agar child viewport muncul.
+    popup_wake_pending: bool,
+    /// Posisi awal jendela konfirmasi capture (diset sekali agar user tetap bebas menyeret).
+    capture_positions: HashMap<u64, egui::Pos2>,
+    /// Posisi awal jendela progress/selesai per `(vp_tag, item_id)` agar tidak memaksa balik tiap frame.
+    task_positions: HashMap<(&'static str, String), egui::Pos2>,
+    /// Pusat jendela sumber saat transisi Capture -> Download -> Task Progress.
+    task_anchors: HashMap<String, egui::Pos2>,
+    /// Tekstur emblem header logo resmi HyperFetch (konsisten dengan icon app & installer).
+    header_emblem_tex: Option<egui::TextureHandle>,
+    /// Ikon jendela popup anak agar seluruh jendela OS memakai logo HyperFetch identik.
+    child_window_icon: Arc<egui::IconData>,
+    /// Jumlah item terakhir (footer + tooltip).
+    total_items: usize,
+    /// Permintaan `RestoreFromTray` yang belum dieksekusi biner (viewport command harus
+    /// dikirim dari `eframe::App`, bukan dari root).
+    restore_pending: bool,
+    /// Jumlah item berjalan terakhir.
+    active_items: usize,
+    /// Laju total terakhir (byte/detik).
+    total_speed_bps: f64,
+    /// Teks tooltip tray terakhir yang dikirim (hindari panggilan `NIM_MODIFY` berulang jika sama).
+    last_tooltip: Option<String>,
+    /// Input dialog Custom Speed Limit.
+    custom_speed_input: String,
+    /// `true` bila input Custom Speed Limit dalam satuan MB/s (`1 MB/s = 1024 KB/s`).
+    custom_speed_mbps: bool,
+    /// Pesan validasi pada dialog Custom Speed Limit.
+    custom_speed_error: Option<String>,
+    /// Umpan balik aksi dari dialog panduan Google Chrome Extension `(ok, pesan)`.
+    extension_status: Option<(bool, String)>,
+    /// Item contoh HANYA untuk jalur `--capture-preview` (lihat [`Self::with_capture_items`]).
+    /// `None` pada jalur jendela nyata: `refresh` membaca daftar asli dari manager.
+    capture_items: Option<Vec<DownloadItem>>,
+    /// Baris terlihat yang harus terseleksi di jalur capture (`None` = tanpa seleksi).
+    capture_selected: Option<usize>,
+    /// Apakah cabang sub-kategori di bawah `All Downloads` diperluas di sidebar ABDM.
+    rail_expanded: bool,
+}
+
+impl HyperFetchApp {
+    /// Interval refresh tabel + tooltip tray (paritas timer UI C# 400 ms).
+    pub const REFRESH_INTERVAL: Duration = Duration::from_millis(400);
+
+    /// Bangun root. `hidden` dari [`initial_state`]/`--tray`; `tray_rx` = channel
+    /// [`crate::gui::tray::start_tray`] (boleh `None` bila tray tidak tersedia).
+    pub fn new(
+        manager: Arc<DownloadManager>,
+        config: AppConfig,
+        hidden: bool,
+        tray_rx: Option<Receiver<TrayCommand>>,
+    ) -> Self {
+        let mut shell = ShellState::new(hidden);
+        shell.speed_limit_kbps = config.speed_limit_kbps.max(0) as u32;
+        let port = config.server_port;
+        let add_form = dialogs::AddUrlForm::from_config(&config);
+        let options_form = dialogs::options_from_config(&config);
+        let options_ask_capture = config.ask_before_capture;
+        let (cap_tx, capture_rx) = tokio_mpsc::unbounded_channel();
+        manager.set_capture_prompt(cap_tx, config.ask_before_capture);
+        let initial_items = manager.items();
+        let known_ids = initial_items.iter().map(|i| i.id.clone()).collect();
+        let last_statuses = initial_items
+            .iter()
+            .map(|i| (i.id.clone(), i.status.clone()))
+            .collect();
+        let (icon_rgba, icon_w, icon_h) = icon::app_icon_rgba(64);
+        let child_window_icon = Arc::new(egui::IconData {
+            rgba: icon_rgba,
+            width: icon_w,
+            height: icon_h,
+        });
+        let custom_speed_input = if config.speed_limit_kbps > 0 {
+            config.speed_limit_kbps.to_string()
+        } else {
+            String::new()
+        };
+        Self {
+            manager,
+            shell,
+            config,
+            port,
+            tray_rx,
+            last_refresh: Instant::now() - Self::REFRESH_INTERVAL,
+            add_form,
+            options_form,
+            options_ask_capture,
+            open_windows: HashSet::new(),
+            capture_rx,
+            known_ids,
+            last_statuses,
+            pending_captures: Vec::new(),
+            next_capture_id: 0,
+            popup_bridge: Arc::new(Mutex::new(PopupBridge::default())),
+            popup_wake_pending: false,
+            capture_positions: HashMap::new(),
+            task_positions: HashMap::new(),
+            task_anchors: HashMap::new(),
+            header_emblem_tex: None,
+            child_window_icon,
+            total_items: 0,
+            restore_pending: false,
+            active_items: 0,
+            total_speed_bps: 0.0,
+            last_tooltip: None,
+            custom_speed_input,
+            custom_speed_mbps: false,
+            custom_speed_error: None,
+            extension_status: None,
+            capture_items: None,
+            capture_selected: None,
+            rail_expanded: true,
+        }
+    }
+
+    /// Bangun root untuk jalur `--capture-preview` dengan **data contoh**: `refresh` memakai
+    /// `items` ini (bukan daftar manager) dan menyeleksi baris terlihat `selected_row` (bila
+    /// ada), supaya bukti gate memperlihatkan tabel terisi, meter progres, kolom
+    /// Speed/Time Left/Parts, dan minimal satu baris terpilih. Jalur jendela nyata tetap
+    /// memakai [`HyperFetchApp::new`] (tanpa data contoh) dan tidak berubah.
+    pub fn with_capture_items(mut self, items: Vec<DownloadItem>, selected_row: Option<usize>) -> Self {
+        self.capture_items = Some(items);
+        self.capture_selected = selected_row;
+        self
+    }
+
+    /// State murni (dipakai test / biner untuk memeriksa `--tray`).
+    pub fn shell(&self) -> &ShellState {
+        &self.shell
+    }
+
+    /// Terapkan event tray ke state murni lalu jalankan efek nyata (viewport command
+    /// dikirim di `update`, manager/limiter langsung).
+    pub fn handle_tray_event(&mut self, ev: TrayCommand) -> TrayEffect {
+        let effect = self.shell.handle(ev);
+        if effect.pause_all {
+            self.manager.action("", "pauseall");
+        }
+        if let Some(cap) = effect.set_speed_limit {
+            GlobalSpeedLimiter::set_limit_kbps(cap as i32);
+            self.config.speed_limit_kbps = cap as i32;
+            self.options_form.speed_limit_kbps = dialogs::clamp_speed_limit_kbps(cap as i32);
+        }
+        if effect.apply_theme {
+            theme::set_mode(&self.shell.theme_mode);
+        }
+        if effect.restore_window {
+            self.restore_pending = true;
+        }
+        effect
+    }
+
+    fn persist_config(&self) {
+        crate::storage::StorageManager::with_base(
+            crate::storage::StorageManager::base_app_dir(),
+        )
+        .save_config(&self.config);
+    }
+
+    /// Ambil (dan reset) permintaan tampilkan + fokus window dashboard. Dipakai biner lewat
+    /// `eframe::App::update` untuk mengirim `ViewportCommand::Visible(true)` + `Focus`.
+    pub fn take_restore_request(&mut self) -> bool {
+        std::mem::take(&mut self.restore_pending)
+    }
+
+    /// Ambil semua perintah tray yang tertunda (non-blocking).
+    fn drain_tray(&mut self) {
+        loop {
+            let command = match self.tray_rx.as_ref().map(Receiver::try_recv) {
+                Some(Ok(command)) => command,
+                Some(Err(TryRecvError::Empty)) | Some(Err(TryRecvError::Disconnected)) | None => {
+                    break
+                }
+            };
+            self.handle_tray_event(command);
+        }
+    }
+
+    fn drain_captures(&mut self) {
+        if self.capture_items.is_some() {
+            return;
+        }
+        while let Ok(req) = self.capture_rx.try_recv() {
+            self.next_capture_id = self.next_capture_id.wrapping_add(1);
+            let form = dialogs::CaptureConfirmForm::from_capture(req, &self.config);
+            self.pending_captures.push(CaptureModalEntry {
+                id: self.next_capture_id,
+                form,
+            });
+            self.popup_wake_pending = true;
+        }
+    }
+
+    /// Refresh snapshot queue + hitungan footer + tooltip tray (timer 400 ms).
+    fn refresh(&mut self) {
+        self.drain_captures();
+
+        // Jalur capture memakai data contoh; jalur jendela nyata membaca manager (tak berubah).
+        let items = match &self.capture_items {
+            Some(sample) => sample.clone(),
+            None => self.manager.items(),
+        };
+        self.shell.ui.refresh(&items);
+
+        if self.capture_items.is_none() {
+            for it in &items {
+                let is_new = self.known_ids.insert(it.id.clone());
+                let prev = self.last_statuses.insert(it.id.clone(), it.status.clone());
+                let now_active = matches!(
+                    it.status.as_str(),
+                    status::QUEUED | status::CONNECTING | status::DOWNLOADING
+                );
+                if is_new && now_active && self.config.show_progress_dialog_on_capture {
+                    self.shell.ui.popup_for(it);
+                    if self.open_windows.insert(it.id.clone()) {
+                        self.popup_wake_pending = true;
+                    }
+                }
+                if it.status == status::COMPLETED && prev.as_deref() != Some(status::COMPLETED) {
+                    let already_open = self.open_windows.contains(&it.id);
+                    if already_open || self.config.show_completion_popup {
+                        self.shell.ui.popup_for(it);
+                        self.open_windows.insert(it.id.clone());
+                        self.popup_wake_pending = true;
+                    }
+                }
+            }
+            self.open_windows
+                .retain(|id| items.iter().any(|it| &it.id == id));
+        }
+
+        if let Some(row) = self.capture_selected {
+            self.shell.ui.select(row);
+        }
+        self.total_items = items.len();
+        self.active_items = items.iter().filter(|it| is_running(it)).count();
+        self.total_speed_bps = items
+            .iter()
+            .filter(|it| is_running(it))
+            .map(|it| it.speed_bps)
+            .sum();
+
+        let tip = tooltip_text_detailed(
+            "HyperFetch",
+            self.active_items,
+            self.total_speed_bps,
+            self.port,
+        );
+        if self.last_tooltip.as_deref() != Some(tip.as_str()) {
+            let _ = set_tooltip(&tip);
+            self.last_tooltip = Some(tip);
+        }
+        self.last_refresh = Instant::now();
+    }
+
+    /// Sembunyikan dashboard ke system tray (paritas `MainForm.OnFormClosing` C#).
+    /// Mengembalikan `true` bila close harus dibatalkan + window disembunyikan.
+    pub fn hide_to_tray(&mut self) -> bool {
+        self.shell.handle_window_close_requested()
+    }
+
+    /// Pompa logika latar belakang (`eframe::App::logic`): tray event, timer refresh
+    /// queue/tooltip, tema, dan permintaan keluar. Tetap dipanggil saat `--tray` / tersembunyi.
+    pub fn tick_background(&mut self, ctx: &egui::Context) -> bool {
+        self.frame_prelude(ctx)
+    }
+
+    /// Ada popup capture atau task window yang sedang aktif ditampilkan?
+    pub fn has_active_popups(&self) -> bool {
+        !self.pending_captures.is_empty() || !self.open_windows.is_empty()
+    }
+
+    /// Ambil permintaan bangunkan root UI satu kali untuk menampilkan child viewport baru saat di tray.
+    pub fn take_popup_wake(&mut self) -> bool {
+        std::mem::take(&mut self.popup_wake_pending)
+    }
+
+    /// Gambar UI dashboard ke `&mut Ui` root (dipanggil oleh `eframe::App::ui` ketika terlihat).
+    pub fn draw_visible(&mut self, ui: &mut egui::Ui) {
+        let p = *theme::palette();
+        self.draw_body(ui, &p);
+    }
+
+    /// Render popup standalone ("New Download" / Progress / Completed) sementara root tersembunyi di tray.
+    pub fn draw_popups_only(&mut self, ui: &mut egui::Ui) {
+        if self.capture_items.is_some() {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        theme::apply_egui_visuals(&ctx);
+        self.process_popup_commands();
+        self.draw_task_windows(ui);
+    }
+
+    fn ensure_header_emblem(&mut self, ctx: &egui::Context) {
+        if self.header_emblem_tex.is_none() {
+            let (rgba, w, h) = icon::app_icon_rgba(64);
+            let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            self.header_emblem_tex = Some(ctx.load_texture(
+                "hyperfetch_header_emblem",
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+    }
+
+    /// Item terpilih (indeks item) — dipakai toolbar/menu.
+    fn selected_item(&self) -> Option<&DownloadItem> {
+        self.shell
+            .ui
+            .selected_row()
+            .and_then(|idx| self.shell.ui.items.get(idx))
+    }
+
+    fn selected_id(&self) -> Option<String> {
+        self.selected_item().map(|item| item.id.clone())
+    }
+
+    /// Frame egui lewat `Context` — dipakai jalur capture/headless. **Jangan** dipanggil dari
+    /// `eframe::App::ui`: eframe 0.37 sudah memberi `&mut Ui` dari dalam `root_ui`, sehingga
+    /// memanggil `root_ui` lagi akan panic (`Context::root_ui was called while the root Ui was
+    /// already borrowed`) — itu crash nyata yang ditemukan saat menjalankan aplikasi terpasang.
+    pub fn update(&mut self, ctx: &egui::Context) {
+        if !self.frame_prelude(ctx) {
+            return;
+        }
+        let p = *theme::palette();
+        ctx.root_ui(|ui| self.draw_body(ui, &p));
+    }
+
+    /// Frame egui dari `&mut Ui` yang SUDAH berada di dalam root UI (eframe). Isi gambarnya sama
+    /// dengan [`Self::update`]; hanya sumber `Ui`-nya berbeda.
+    pub fn draw_in(&mut self, ui: &mut egui::Ui) {
+        let close = {
+            let ctx = ui.ctx().clone();
+            !self.frame_prelude(&ctx)
+        };
+        if close {
+            return;
+        }
+        let p = *theme::palette();
+        self.draw_body(ui, &p);
+    }
+
+    /// Bagian per-frame yang hanya butuh `Context`: tema, tray, refresh, permintaan repaint.
+    /// `false` = frame ini minta aplikasi ditutup (sudah mengirim `ViewportCommand::Close`).
+    fn frame_prelude(&mut self, ctx: &egui::Context) -> bool {
+        // Widget bawaan egui (menu, selectable_label, teks) mengikuti palet HyperFetch.
+        theme::apply_egui_visuals(ctx);
+        self.drain_tray();
+        self.drain_captures();
+        if self.shell.exit_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return false;
+        }
+        if self.last_refresh.elapsed() >= Self::REFRESH_INTERVAL {
+            self.refresh();
+        }
+        // Tetap repaint walau window tersembunyi: tray + timer harus hidup (`--tray`).
+        ctx.request_repaint_after(Duration::from_millis(200));
+        true
+    }
+
+    /// Satu-satunya tempat yang menggambar isi dashboard (dipakai `update` dan `draw_in`).
+    fn draw_body(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        self.ensure_header_emblem(ui.ctx());
+        if self.capture_items.is_none() {
+            self.process_popup_commands();
+        }
+        self.draw_header(ui, p);
+        self.draw_rail(ui, p);
+        self.draw_toolbar(ui, p);
+        self.draw_footer(ui, p);
+        self.draw_table(ui, p);
+        self.draw_dialogs(ui, p);
+        if self.capture_items.is_none() {
+            self.draw_task_windows(ui);
+        }
+    }
+
+    fn draw_header(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        // Bilah atas bersih bergaya ABDM: brand badge di kiri + utilitas kanan (Search pill, Speed, Theme).
+        // `ui.add_space(10.0)` di kiri mempertahankan piksel (5,5) sebagai `bg_canvas` polos.
+        egui::Panel::top("hyperfetch_header")
+            .exact_size(HEADER_HEIGHT)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(p.bg_canvas))
+            .show(ui, |ui| {
+                let bar_rect = ui.max_rect();
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(10.0);
+                    draw_header_brand(ui, p, self.header_emblem_tex.as_ref());
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        let is_light = theme::is_light();
+                        let theme_label = if is_light { "White" } else { "Dark" };
+                        let theme_icon = if is_light { "sun" } else { "moon" };
+                        if header_pill_button(ui, p, theme_icon, theme_label).clicked() {
+                            self.handle_tray_event(TrayCommand::ToggleTheme);
+                            self.config.theme_mode = self.shell.theme_mode.clone();
+                            self.options_form.light_theme =
+                                self.config.theme_mode.eq_ignore_ascii_case("Light");
+                            self.persist_config();
+                        }
+
+                        ui.add_space(6.0);
+                        let speed_label =
+                            format_speed_button_label(self.shell.speed_limit_kbps as i32);
+                        egui::Frame::new()
+                            .fill(p.bg_surface)
+                            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(15.0)
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.menu_button(
+                                    egui::RichText::new(speed_label)
+                                        .size(11.5)
+                                        .color(p.text_secondary),
+                                    |ui| {
+                                        for cap in SPEED_PRESETS_KBPS {
+                                            let label = if cap == 0 {
+                                                "Unlimited".to_string()
+                                            } else {
+                                                format_speed_limit_short(cap as i32)
+                                            };
+                                            if ui
+                                                .selectable_label(
+                                                    self.shell.speed_limit_kbps == cap,
+                                                    label,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.handle_tray_event(
+                                                    TrayCommand::SetSpeedLimit(cap),
+                                                );
+                                                self.persist_config();
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                        let is_custom = self.shell.speed_limit_kbps > 0
+                                            && !SPEED_PRESETS_KBPS
+                                                .contains(&self.shell.speed_limit_kbps);
+                                        let custom_label = if is_custom {
+                                            format!(
+                                                "Custom ({})...",
+                                                format_speed_limit_short(
+                                                    self.shell.speed_limit_kbps as i32
+                                                )
+                                            )
+                                        } else {
+                                            "Custom...".to_string()
+                                        };
+                                        if ui.selectable_label(is_custom, custom_label).clicked() {
+                                            if self.shell.speed_limit_kbps >= 1024
+                                                && self.shell.speed_limit_kbps % 1024 == 0
+                                            {
+                                                self.custom_speed_mbps = true;
+                                                self.custom_speed_input =
+                                                    (self.shell.speed_limit_kbps / 1024)
+                                                        .to_string();
+                                            } else {
+                                                self.custom_speed_mbps = false;
+                                                self.custom_speed_input = if self
+                                                    .shell
+                                                    .speed_limit_kbps
+                                                    == 0
+                                                {
+                                                    String::new()
+                                                } else {
+                                                    self.shell.speed_limit_kbps.to_string()
+                                                };
+                                            }
+                                            self.custom_speed_error = None;
+                                            self.shell.custom_speed_dialog = true;
+                                            ui.close();
+                                        }
+                                    },
+                                );
+                            });
+
+                        ui.add_space(8.0);
+                        widgets::search_pill(
+                            ui,
+                            p,
+                            "Search in the List",
+                            &mut self.shell.ui.query,
+                            232.0,
+                        );
+                        let query = self.shell.ui.query.clone();
+                        self.shell.ui.set_query(&query);
+                    });
+                });
+                ui.painter().hline(
+                    bar_rect.min.x..=bar_rect.max.x,
+                    bar_rect.max.y - 0.5,
+                    egui::Stroke::new(1.0, p.border_subtle),
+                );
+            });
+    }
+
+    fn start_queue_or_resume(&mut self) {
+        match self.selected_id() {
+            Some(id) => {
+                self.manager.action(&id, "resume");
+            }
+            None => {
+                self.manager.action("", "startall");
+            }
+        }
+    }
+
+    fn pause_selected(&mut self) {
+        if let Some(id) = self.selected_id() {
+            self.manager.action(&id, "pause");
+        }
+    }
+
+    fn draw_rail(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        egui::Panel::left("hyperfetch_rail")
+            .exact_size(RAIL_WIDTH)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_canvas)
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ui, |ui| {
+                widgets::card(ui, p, theme::RADIUS_RAIL_CARD, p.bg_surface, |ui| {
+                    ui.set_min_height((ui.available_height()).max(0.0));
+                    let counts = |cat: &str| category_count(&self.shell.ui.items, cat);
+                    let mut next_category: Option<&str> = None;
+
+                    ui.label(
+                        egui::RichText::new("CATEGORIES")
+                            .size(10.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(4.0);
+
+                    let all_selected = self.shell.ui.category == "All Downloads";
+                    let chevron = if self.rail_expanded {
+                        "chevron_down"
+                    } else {
+                        "chevron_right"
+                    };
+                    let (row_clicked, chev_clicked) = draw_rail_row(
+                        ui,
+                        p,
+                        "All Downloads",
+                        counts("All Downloads"),
+                        all_selected,
+                        false,
+                        Some(chevron),
+                    );
+                    if chev_clicked {
+                        self.rail_expanded = !self.rail_expanded;
+                    } else if row_clicked {
+                        next_category = Some("All Downloads");
+                    }
+
+                    if self.rail_expanded {
+                        for cat in [
+                            "Programs",
+                            "Music",
+                            "Video",
+                            "Documents",
+                            "Compressed",
+                            "General",
+                        ] {
+                            let selected = self.shell.ui.category == cat;
+                            let (clicked, _) =
+                                draw_rail_row(ui, p, cat, counts(cat), selected, true, None);
+                            if clicked {
+                                next_category = Some(cat);
+                            }
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("STATUS")
+                            .size(10.0)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(4.0);
+
+                    for cat in ["Unfinished", "Finished"] {
+                        let selected = self.shell.ui.category == cat;
+                        let (clicked, _) =
+                            draw_rail_row(ui, p, cat, counts(cat), selected, false, None);
+                        if clicked {
+                            next_category = Some(cat);
+                        }
+                    }
+
+                    if let Some(cat) = next_category {
+                        self.shell.ui.set_category(cat);
+                    }
+
+                    // Jarak garis pemisah di bawah `STATUS` disamakan proporsional dengan garis di atas `STATUS`.
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            let (dot_r, _) = ui.allocate_exact_size(
+                                egui::vec2(8.0, 14.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(
+                                dot_r.center(),
+                                3.5,
+                                p.accent_success,
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Bridge 127.0.0.1:{}",
+                                    self.config.server_port
+                                ))
+                                .size(11.0)
+                                .monospace()
+                                .color(p.text_muted),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Version v{}",
+                                    env!("CARGO_PKG_VERSION")
+                                ))
+                                .size(10.5)
+                                .monospace()
+                                .color(p.text_muted),
+                            );
+                        });
+                    });
+                });
+            });
+    }
+
+    fn draw_toolbar(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        egui::Panel::top("hyperfetch_toolbar")
+            .exact_size(TOOLBAR_HEIGHT)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_canvas)
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ui, |ui| {
+                let bar_rect = ui.max_rect();
+                ui.horizontal_centered(|ui| {
+                    if widgets::add_url_pill_button(ui, p, "Add URL").clicked() {
+                        self.toolbar_action("Add URL");
+                    }
+                    widgets::toolbar_divider(ui, p);
+
+                    let has_sel = self.selected_id().is_some();
+                    if widgets::icon_toolbar_button(
+                        ui,
+                        p,
+                        "Start Queue",
+                        "play",
+                        Some(p.accent_success),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.toolbar_action("Start Queue");
+                    }
+                    if widgets::icon_toolbar_button(
+                        ui,
+                        p,
+                        "Stop Queue",
+                        "pause",
+                        Some(p.accent_paused),
+                        has_sel,
+                    )
+                    .clicked()
+                    {
+                        self.toolbar_action("Stop Queue");
+                    }
+                    if widgets::icon_toolbar_button(
+                        ui,
+                        p,
+                        "Stop All",
+                        "stop",
+                        Some(p.accent_danger),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.toolbar_action("Stop All");
+                    }
+                    if widgets::icon_toolbar_button(
+                        ui,
+                        p,
+                        "Remove",
+                        "trash",
+                        Some(p.accent_danger),
+                        has_sel,
+                    )
+                    .clicked()
+                    {
+                        self.toolbar_action("Remove");
+                    }
+
+                    widgets::toolbar_divider(ui, p);
+
+                    if widgets::icon_toolbar_button(ui, p, "Open Folder", "folder", None, has_sel)
+                        .clicked()
+                    {
+                        self.toolbar_action("Open Folder");
+                    }
+                    if widgets::icon_toolbar_button(ui, p, "Settings", "settings", None, true)
+                        .clicked()
+                    {
+                        self.toolbar_action("Settings");
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if header_pill_button(ui, p, "globe", "Chrome Extension").clicked() {
+                            self.extension_status = None;
+                            self.shell.extension_dialog = true;
+                        }
+                    });
+                });
+                ui.painter().hline(
+                    bar_rect.min.x..=bar_rect.max.x,
+                    bar_rect.max.y - 0.5,
+                    egui::Stroke::new(1.0, p.border_subtle),
+                );
+            });
+    }
+
+    fn toolbar_action(&mut self, label: &str) {
+        match label {
+            "Add URL" => {
+                self.add_form = dialogs::AddUrlForm::from_config(&self.config);
+                self.shell.add_url_dialog = true;
+            }
+            "Start Queue" => self.start_queue_or_resume(),
+            "Stop Queue" => self.pause_selected(),
+            "Stop All" => {
+                self.manager.action("", "pauseall");
+            }
+            "Remove" => {
+                if let Some(id) = self.selected_id() {
+                    self.manager.action(&id, "delete");
+                }
+            }
+            "Open Folder" => {
+                if let Some(id) = self.selected_id() {
+                    self.manager.action(&id, "openfolder");
+                }
+            }
+            "Settings" => {
+                self.options_form = dialogs::options_from_config(&self.config);
+                self.options_ask_capture = self.config.ask_before_capture;
+                self.shell.options_dialog = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_footer(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        egui::Panel::bottom("hyperfetch_footer")
+            .exact_size(FOOTER_HEIGHT)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(p.bg_canvas))
+            .show(ui, |ui| {
+                let bar_rect = ui.max_rect();
+                ui.painter().hline(
+                    bar_rect.min.x..=bar_rect.max.x,
+                    bar_rect.min.y + 0.5,
+                    egui::Stroke::new(1.0, p.border_subtle),
+                );
+                let active_item = self
+                    .selected_item()
+                    .or_else(|| self.shell.ui.items.first())
+                    .cloned();
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(12.0);
+                    let (seg_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(180.0, 12.0), egui::Sense::hover());
+                    widgets::segment_strip(ui.painter(), seg_rect, p, active_item.as_ref());
+                    ui.add_space(8.0);
+                    if let Some(item) = active_item.as_ref() {
+                        let caption = format!(
+                            "{} · {:.1}% ({} / {})",
+                            item.file_name,
+                            item.progress_percent(),
+                            format_bytes(item.downloaded_bytes),
+                            format_bytes(item.total_bytes),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(caption)
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            )
+                            .truncate(),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Select a download to inspect its live segment map.")
+                                .size(11.5)
+                                .color(p.text_muted),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Jarak dari tepi kanan jendela (dipertahankan agar laju tidak mepet tepi).
+                        ui.add_space(FOOTER_RIGHT_PAD);
+                        let color = if self.active_items > 0 {
+                            p.accent_on_surface
+                        } else {
+                            p.text_secondary
+                        };
+                        ui.label(
+                            egui::RichText::new(footer_label(
+                                self.total_items,
+                                self.active_items,
+                                self.total_speed_bps,
+                            ))
+                            .size(11.5)
+                            .monospace()
+                            .color(color),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn draw_table(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_canvas)
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ui, |ui| {
+                let items = self.shell.ui.items.clone();
+                let event = table::draw_table(ui, p, &mut self.shell.ui, &items);
+                if event == Some(RowEvent::Activated) {
+                    if let Some(idx) = self.shell.ui.selected_row() {
+                        if let Some(item) = self.shell.ui.items.get(idx).cloned() {
+                            self.shell.ui.popup_for(&item).visible = true;
+                            self.open_windows.insert(item.id);
+                            self.popup_wake_pending = true;
+                        }
+                    }
+                }
+            });
+    }
+
+    fn draw_dialogs(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        if self.shell.add_url_dialog {
+            let mut open = true;
+            let mut action = dialogs::AddUrlAction::None;
+            let dialog_center = ui.ctx().content_rect().center();
+            egui::Window::new("Add URL Download")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(dialog_center)
+                .show(ui.ctx(), |ui| {
+                    action = dialogs::draw_add_url(ui, p, &mut self.add_form);
+                });
+            if action != dialogs::AddUrlAction::None {
+                if let dialogs::AddUrlAction::Submit { start_now } = action {
+                    if let Ok(result) = dialogs::add_url_result(&self.add_form) {
+                        let folder = self.add_form.folder.trim();
+                        let save_dir =
+                            if !folder.is_empty() && folder != self.config.base_download_dir.trim()
+                            {
+                                Some(PathBuf::from(folder))
+                            } else {
+                                None
+                            };
+                        let req = CaptureRequest {
+                            url: result.url,
+                            file_name: result.file_name,
+                            referer: result.referer,
+                            ..Default::default()
+                        };
+                        if let Ok(new_id) = self.manager.enqueue_configured(
+                            req,
+                            save_dir,
+                            Some(result.connections),
+                            start_now,
+                        ) {
+                            self.known_ids.insert(new_id.clone());
+                            if start_now && self.config.show_progress_dialog_on_capture {
+                                if let Some(rect) = ui.ctx().input(|i| i.viewport().outer_rect) {
+                                    self.task_anchors.insert(new_id.clone(), rect.center());
+                                }
+                                self.open_windows.insert(new_id);
+                                self.popup_wake_pending = true;
+                            }
+                        }
+                    }
+                    self.refresh();
+                }
+                self.shell.add_url_dialog = false;
+            } else if !open {
+                self.shell.add_url_dialog = false;
+            }
+        }
+
+        if self.shell.options_dialog {
+            let mut open = true;
+            let mut action = dialogs::OptionsAction::None;
+            egui::Window::new("Settings")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ui.ctx().content_rect().center())
+                .show(ui.ctx(), |ui| {
+                    action = dialogs::draw_options(ui, p, &mut self.options_form);
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.options_ask_capture,
+                        "Confirm before starting browser download captures (ABDM popup)",
+                    );
+                });
+            match action {
+                dialogs::OptionsAction::Save => {
+                    let mut cfg = dialogs::config_from_options(&self.config, &self.options_form);
+                    cfg.ask_before_capture = self.options_ask_capture;
+                    self.config = cfg;
+                    self.manager.set_ask_before_capture(self.options_ask_capture);
+                    self.shell.speed_limit_kbps = self.config.speed_limit_kbps.max(0) as u32;
+                    GlobalSpeedLimiter::set_limit_kbps(self.config.speed_limit_kbps);
+                    self.persist_config();
+                    theme::set_mode(&self.config.theme_mode);
+                    self.shell.theme_mode = self.config.theme_mode.clone();
+                    self.shell.options_dialog = false;
+                }
+                dialogs::OptionsAction::Cancel => self.shell.options_dialog = false,
+                dialogs::OptionsAction::None => {
+                    if !open {
+                        self.shell.options_dialog = false;
+                    }
+                }
+            }
+        }
+
+        if self.shell.custom_speed_dialog {
+            let mut open = true;
+            let mut submit = false;
+            let mut set_unlimited = false;
+            let mut close = false;
+            egui::Window::new("Custom Speed Limit")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(340.0)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ui.ctx().content_rect().center())
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        egui::RichText::new("Set global bandwidth cap across all active downloads.")
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        widgets::text_field(
+                            ui,
+                            p,
+                            "0 = Unlimited (e.g. 1500 or 2.5)",
+                            &mut self.custom_speed_input,
+                        );
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                        ui.selectable_value(&mut self.custom_speed_mbps, false, "KB/s");
+                        ui.selectable_value(&mut self.custom_speed_mbps, true, "MB/s");
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("1 MB/s = 1024 KB/s · Max 1,000,000 KB/s")
+                            .size(10.5)
+                            .color(p.text_muted),
+                    );
+                    if let Some(err) = &self.custom_speed_error {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(err).size(11.5).color(p.accent_danger));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply").clicked() {
+                            submit = true;
+                        }
+                        if ui.button("Unlimited").clicked() {
+                            set_unlimited = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+
+            if set_unlimited {
+                self.handle_tray_event(TrayCommand::SetSpeedLimit(0));
+                self.persist_config();
+                self.custom_speed_error = None;
+                self.shell.custom_speed_dialog = false;
+            } else if submit {
+                match parse_custom_speed_kbps(&self.custom_speed_input, self.custom_speed_mbps) {
+                    Ok(kbps) => {
+                        self.handle_tray_event(TrayCommand::SetSpeedLimit(kbps));
+                        self.persist_config();
+                        self.custom_speed_error = None;
+                        self.shell.custom_speed_dialog = false;
+                    }
+                    Err(err) => {
+                        self.custom_speed_error = Some(err);
+                    }
+                }
+            } else if close || !open {
+                self.custom_speed_error = None;
+                self.shell.custom_speed_dialog = false;
+            }
+        }
+
+        if self.shell.extension_dialog {
+            let mut open = true;
+            let mut close = false;
+            let (base_dir, ext_dir, has_manifest) = resolve_extension_dirs();
+            egui::Window::new("Install Google Chrome Extension")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(490.0)
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(ui.ctx().content_rect().center())
+                .show(ui.ctx(), |ui| {
+                    widgets::card(ui, p, 8.0, p.bg_canvas, |ui| {
+                        ui.label(
+                            egui::RichText::new("Extension Folder (Unpacked)")
+                                .size(11.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(ext_dir.display().to_string())
+                                .size(11.0)
+                                .monospace()
+                                .color(if has_manifest {
+                                    p.accent_success
+                                } else {
+                                    p.accent_danger
+                                }),
+                        );
+                        ui.add_space(2.0);
+                        let status_hint = if has_manifest {
+                            format!(
+                                "Ready (manifest.json found · Extension ID: {})",
+                                crate::extension::FIXED_EXTENSION_ID
+                            )
+                        } else {
+                            "manifest.json not found in this folder — run HyperFetch_Setup.exe to extract extension files."
+                                .to_string()
+                        };
+                        ui.label(egui::RichText::new(status_hint).size(10.5).color(p.text_muted));
+                    });
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Steps to install in Google Chrome / Edge / Brave:")
+                            .size(12.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    for step in [
+                        "1. Open chrome://extensions in Google Chrome (or click Copy URL below).",
+                        "2. Enable 'Developer mode' toggle at the top-right corner.",
+                        "3. Click 'Load unpacked' at the top-left corner.",
+                        "4. Select the unpacked extension\\ folder shown above.",
+                        "5. Native Messaging connects automatically once registered.",
+                    ] {
+                        ui.label(
+                            egui::RichText::new(step)
+                                .size(11.5)
+                                .color(p.text_secondary),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Copy chrome://extensions").clicked() {
+                            ui.ctx().copy_text("chrome://extensions".to_string());
+                            self.extension_status = Some((
+                                true,
+                                "Copied chrome://extensions — paste into Chrome address bar."
+                                    .to_string(),
+                            ));
+                        }
+                        if ui.button("Open extension\\ Folder").clicked() {
+                            let target = if ext_dir.is_dir() { &ext_dir } else { &base_dir };
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(target)
+                                .spawn();
+                        }
+                        if ui.button("Copy Folder Path").clicked() {
+                            ui.ctx().copy_text(ext_dir.display().to_string());
+                            self.extension_status =
+                                Some((true, "Copied extension folder path.".to_string()));
+                        }
+                        if ui.button("Register Browser Host").clicked() {
+                            match crate::extension::install_and_register_all(
+                                &base_dir,
+                                crate::extension::RegistryRoot::Production,
+                            ) {
+                                Ok(_) => {
+                                    self.extension_status = Some((
+                                        true,
+                                        format!(
+                                            "Registered HKCU native messaging host for {}",
+                                            base_dir.display()
+                                        ),
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.extension_status = Some((
+                                        false,
+                                        format!("Registration failed: {err}"),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+
+                    if let Some((ok, msg)) = &self.extension_status {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(msg).size(11.0).color(if *ok {
+                                p.accent_success
+                            } else {
+                                p.accent_danger
+                            }),
+                        );
+                    }
+
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+
+            if close || !open {
+                self.shell.extension_dialog = false;
+            }
+        }
+    }
+
+    fn process_popup_commands(&mut self) {
+        let cmds = {
+            let mut guard = self.popup_bridge.lock().unwrap();
+            std::mem::take(&mut guard.commands)
+        };
+        if cmds.is_empty() {
+            return;
+        }
+        let mut need_refresh = false;
+        for cmd in cmds {
+            match cmd {
+                PopupCommand::TogglePauseResume(id) => {
+                    let running = self
+                        .shell
+                        .ui
+                        .items
+                        .iter()
+                        .find(|it| it.id == id)
+                        .is_some_and(is_running);
+                    if running {
+                        self.manager.action(&id, "pause");
+                    } else {
+                        self.manager.action(&id, "resume");
+                    }
+                    need_refresh = true;
+                }
+                PopupCommand::OpenAction(id, kind) => {
+                    let act = match kind {
+                        viewmodel::OpenKind::File => "open",
+                        viewmodel::OpenKind::Folder => "openfolder",
+                    };
+                    self.manager.action(&id, act);
+                    let close_done = self
+                        .shell
+                        .ui
+                        .popup_get(&id)
+                        .is_some_and(|p| p.completed_view && p.close_after_open);
+                    if close_done {
+                        if let Some(p) = self.shell.ui.popup_get_mut(&id) {
+                            p.visible = false;
+                        }
+                        self.open_windows.remove(&id);
+                    }
+                }
+                PopupCommand::CloseTask(id) => {
+                    if let Some(p) = self.shell.ui.popup_get_mut(&id) {
+                        p.visible = false;
+                    }
+                    self.open_windows.remove(&id);
+                }
+                PopupCommand::SetPartInfo(id, expanded) => {
+                    if let Some(p) = self.shell.ui.popup_get_mut(&id) {
+                        p.part_info_expanded = expanded;
+                    }
+                }
+                PopupCommand::ShowDetails(id) => {
+                    if let Some(p) = self.shell.ui.popup_get_mut(&id) {
+                        p.manual_details = true;
+                        p.completed_view = false;
+                    }
+                    self.popup_wake_pending = true;
+                }
+                PopupCommand::ConfirmCapture {
+                    capture_id,
+                    form,
+                    start_now,
+                } => {
+                    self.pending_captures.retain(|c| c.id != capture_id);
+                    self.capture_positions.remove(&capture_id);
+                    let anchor_center = self
+                        .popup_bridge
+                        .lock()
+                        .unwrap()
+                        .capture_centers
+                        .remove(&capture_id);
+                    if form.auto_start_next_time {
+                        self.config.ask_before_capture = false;
+                        self.options_ask_capture = false;
+                        self.manager.set_ask_before_capture(false);
+                        self.persist_config();
+                    }
+                    let req = form.into_request();
+                    let folder = form.folder.trim();
+                    let save_dir =
+                        if !folder.is_empty() && folder != self.config.base_download_dir.trim() {
+                            Some(PathBuf::from(folder))
+                        } else {
+                            None
+                        };
+                    let conns = dialogs::clamp_connections(form.connections);
+                    if let Ok(new_id) =
+                        self.manager
+                            .enqueue_configured(req, save_dir, Some(conns), start_now)
+                    {
+                        self.known_ids.insert(new_id.clone());
+                        if start_now && self.config.show_progress_dialog_on_capture {
+                            if let Some(center) = anchor_center {
+                                self.task_anchors.insert(new_id.clone(), center);
+                            }
+                            self.open_windows.insert(new_id);
+                            self.popup_wake_pending = true;
+                        }
+                    }
+                    need_refresh = true;
+                }
+                PopupCommand::CancelCapture(capture_id) => {
+                    self.pending_captures.retain(|c| c.id != capture_id);
+                    self.capture_positions.remove(&capture_id);
+                    self.popup_bridge
+                        .lock()
+                        .unwrap()
+                        .capture_centers
+                        .remove(&capture_id);
+                }
+            }
+        }
+        if need_refresh {
+            self.refresh();
+        }
+    }
+
+    fn sync_popup_bridge(&mut self, active_ids: &[String]) {
+        let mut guard = self.popup_bridge.lock().unwrap();
+        guard.items.clear();
+        guard.popups.clear();
+        for id in active_ids {
+            if let Some(item) = self.shell.ui.items.iter().find(|it| &it.id == id).cloned() {
+                self.shell.ui.tick_popup(&item);
+                let popup = self.shell.ui.popup_for(&item).clone();
+                guard.items.insert(id.clone(), item);
+                guard.popups.insert(id.clone(), popup);
+            }
+        }
+        let valid_caps: HashSet<u64> = self.pending_captures.iter().map(|c| c.id).collect();
+        guard.captures.retain(|id, _| valid_caps.contains(id));
+        guard.capture_centers.retain(|id, _| valid_caps.contains(id));
+        let active_set: HashSet<&str> = active_ids.iter().map(String::as_str).collect();
+        guard
+            .task_centers
+            .retain(|id, _| active_set.contains(id.as_str()));
+        for entry in &self.pending_captures {
+            guard
+                .captures
+                .entry(entry.id)
+                .or_insert_with(|| entry.form.clone());
+        }
+    }
+
+    fn draw_task_windows(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let ids: Vec<String> = self
+            .open_windows
+            .iter()
+            .filter(|id| {
+                self.shell.ui.items.iter().any(|item| &item.id == *id)
+                    && self
+                        .shell
+                        .ui
+                        .popup_get(id)
+                        .map(|p| p.visible)
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        self.sync_popup_bridge(&ids);
+        self.capture_positions
+            .retain(|cid, _| self.pending_captures.iter().any(|c| c.id == *cid));
+        self.task_positions
+            .retain(|(_, id), _| self.open_windows.contains(id));
+        self.task_anchors
+            .retain(|id, _| self.open_windows.contains(id));
+
+        // 1. Popup konfirmasi capture "New Download" ABDM (native OS window standalone).
+        for cap_id in self.pending_captures.iter().map(|c| c.id).collect::<Vec<_>>() {
+            let cap_size = [560.0, 345.0];
+            let initial_pos = *self.capture_positions.entry(cap_id).or_insert_with(|| {
+                let work = monitor_work_area_points(&ctx, self.shell.ui.dashboard_visible(), None);
+                centered_popup_position(work, cap_size, None)
+            });
+            let vp_id = egui::ViewportId::from_hash_of(("hyperfetch_capture_popup", cap_id));
+            let builder = egui::ViewportBuilder::default()
+                .with_title("New Download - HyperFetch")
+                .with_inner_size(cap_size)
+                .with_resizable(false)
+                .with_position(initial_pos)
+                .with_icon(self.child_window_icon.clone());
+            let bridge = self.popup_bridge.clone();
+            ctx.show_viewport_deferred(vp_id, builder, move |ui, _class| {
+                if let Some(rect) = ui
+                    .ctx()
+                    .input(|i| i.viewport().outer_rect)
+                    .filter(|r| r.width() >= 200.0 && r.height() >= 120.0)
+                {
+                    bridge.lock().unwrap().capture_centers.insert(cap_id, rect.center());
+                }
+                let ctx = ui.ctx().clone();
+                theme::apply_egui_visuals(&ctx);
+                let p = *theme::palette();
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    let mut guard = bridge.lock().unwrap();
+                    guard.commands.push(PopupCommand::CancelCapture(cap_id));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    return;
+                }
+                let Some(mut form) = bridge.lock().unwrap().captures.get(&cap_id).cloned() else {
+                    return;
+                };
+                let mut action = dialogs::CaptureConfirmAction::None;
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(p.bg_canvas)
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ui, |ui| {
+                        action = dialogs::draw_capture_confirm(ui, &p, &mut form);
+                    });
+                let mut guard = bridge.lock().unwrap();
+                guard.captures.insert(cap_id, form.clone());
+                match action {
+                    dialogs::CaptureConfirmAction::DownloadNow => {
+                        guard.commands.push(PopupCommand::ConfirmCapture {
+                            capture_id: cap_id,
+                            form: Box::new(form),
+                            start_now: true,
+                        });
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    dialogs::CaptureConfirmAction::AddToQueue => {
+                        guard.commands.push(PopupCommand::ConfirmCapture {
+                            capture_id: cap_id,
+                            form: Box::new(form),
+                            start_now: false,
+                        });
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    dialogs::CaptureConfirmAction::Cancel => {
+                        guard.commands.push(PopupCommand::CancelCapture(cap_id));
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    dialogs::CaptureConfirmAction::None => {}
+                }
+            });
+        }
+
+        // 2. Jendela Progress / Completed per tugas (native OS window standalone).
+        for id in ids {
+            let Some(item) = self.shell.ui.items.iter().find(|it| it.id == id).cloned() else {
+                self.open_windows.remove(&id);
+                continue;
+            };
+            let popup_snap = self.shell.ui.popup_for(&item).clone();
+            if !popup_snap.visible {
+                self.open_windows.remove(&id);
+                continue;
+            }
+            let title = task_window::window_title(&popup_snap, &item);
+            let (vp_tag, size, min_size, resizable) = if popup_snap.completed_view {
+                ("hyperfetch_task_done", [600.0, 280.0], [540.0, 250.0], false)
+            } else {
+                ("hyperfetch_task_prog", [680.0, 540.0], [560.0, 380.0], true)
+            };
+            self.task_positions
+                .retain(|(tag, k), _| k != &id || *tag == vp_tag);
+            let initial_pos = *self
+                .task_positions
+                .entry((vp_tag, id.clone()))
+                .or_insert_with(|| {
+                    let anchor = self.task_anchors.remove(&id).or_else(|| {
+                        self.popup_bridge
+                            .lock()
+                            .unwrap()
+                            .task_centers
+                            .get(&id)
+                            .copied()
+                    });
+                    let work = monitor_work_area_points(&ctx, self.shell.ui.dashboard_visible(), anchor);
+                    centered_popup_position(work, size, anchor)
+                });
+            let vp_id = egui::ViewportId::from_hash_of((vp_tag, id.as_str()));
+            let builder = egui::ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size(size)
+                .with_min_inner_size(min_size)
+                .with_resizable(resizable)
+                .with_position(initial_pos)
+                .with_icon(self.child_window_icon.clone());
+            let bridge = self.popup_bridge.clone();
+            let item_id = id.clone();
+            ctx.show_viewport_deferred(vp_id, builder, move |ui, _class| {
+                let ctx = ui.ctx().clone();
+                if let Some(rect) = ctx
+                    .input(|i| i.viewport().outer_rect)
+                    .filter(|r| r.width() >= 200.0 && r.height() >= 120.0)
+                {
+                    bridge
+                        .lock()
+                        .unwrap()
+                        .task_centers
+                        .insert(item_id.clone(), rect.center());
+                }
+                theme::apply_egui_visuals(&ctx);
+                let p = *theme::palette();
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    let mut guard = bridge.lock().unwrap();
+                    guard.commands.push(PopupCommand::CloseTask(item_id.clone()));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    return;
+                }
+                let (item_opt, popup_opt) = {
+                    let guard = bridge.lock().unwrap();
+                    (
+                        guard.items.get(&item_id).cloned(),
+                        guard.popups.get(&item_id).cloned(),
+                    )
+                };
+                let Some(item) = item_opt else {
+                    return;
+                };
+                let popup_before =
+                    popup_opt.unwrap_or_else(|| PopupState::new(&item_id));
+                let mut local_state = UiState::new();
+                local_state.insert_popup(popup_before.clone());
+
+                let mut action = task_window::TaskWindowAction::None;
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(p.bg_canvas)
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ui, |ui| {
+                        action = task_window::draw_task_window_interactive(
+                            ui,
+                            &mut local_state,
+                            &item,
+                        );
+                    });
+
+                let popup_after = local_state
+                    .popup_get(&item_id)
+                    .cloned()
+                    .unwrap_or_else(|| popup_before.clone());
+                let mut wake_root = false;
+                let mut guard = bridge.lock().unwrap();
+                if popup_after.part_info_expanded != popup_before.part_info_expanded {
+                    guard.commands.push(PopupCommand::SetPartInfo(
+                        item_id.clone(),
+                        popup_after.part_info_expanded,
+                    ));
+                    wake_root = true;
+                }
+                if popup_after.manual_details && !popup_before.manual_details {
+                    guard.commands.push(PopupCommand::ShowDetails(item_id.clone()));
+                    wake_root = true;
+                }
+                match action {
+                    task_window::TaskWindowAction::TogglePauseResume => {
+                        guard
+                            .commands
+                            .push(PopupCommand::TogglePauseResume(item_id.clone()));
+                        wake_root = true;
+                    }
+                    task_window::TaskWindowAction::OpenFile => {
+                        guard.commands.push(PopupCommand::OpenAction(
+                            item_id.clone(),
+                            viewmodel::OpenKind::File,
+                        ));
+                        wake_root = true;
+                    }
+                    task_window::TaskWindowAction::OpenFolder => {
+                        guard.commands.push(PopupCommand::OpenAction(
+                            item_id.clone(),
+                            viewmodel::OpenKind::Folder,
+                        ));
+                        wake_root = true;
+                    }
+                    task_window::TaskWindowAction::Close => {
+                        guard
+                            .commands
+                            .push(PopupCommand::CloseTask(item_id.clone()));
+                        wake_root = true;
+                    }
+                    task_window::TaskWindowAction::None => {}
+                }
+                if wake_root {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                if item.status == status::DOWNLOADING || item.status == status::CONNECTING {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+            });
+        }
+    }
+}
+
+/// Perkiraan tambahan lebar/tinggi frame dekorasi OS Windows (border + title bar) dalam point logis.
+const POPUP_CHROME_PAD_W: f32 = 16.0;
+const POPUP_CHROME_PAD_H: f32 = 38.0;
+const POPUP_WORK_MARGIN: f32 = 8.0;
+
+/// Hitung posisi pojok kiri-atas jendela (`ViewportBuilder::with_position`) dalam koordinat point
+/// logis agar jendela berpusat pada `anchor_center` (atau tengah `work_area` bila `None`),
+/// dan tetap berada di dalam area kerja monitor agar tidak terpotong tepi layar/taskbar.
+pub fn centered_popup_position(
+    work_area: egui::Rect,
+    inner_size: [f32; 2],
+    anchor_center: Option<egui::Pos2>,
+) -> egui::Pos2 {
+    let outer_w = (inner_size[0] + POPUP_CHROME_PAD_W).max(1.0);
+    let outer_h = (inner_size[1] + POPUP_CHROME_PAD_H).max(1.0);
+    let target_center = anchor_center.unwrap_or_else(|| work_area.center());
+    let raw_x = target_center.x - outer_w * 0.5;
+    let raw_y = target_center.y - outer_h * 0.5;
+    let min_x = work_area.min.x + POPUP_WORK_MARGIN;
+    let min_y = work_area.min.y + POPUP_WORK_MARGIN;
+    let max_x = (work_area.max.x - outer_w - POPUP_WORK_MARGIN).max(min_x);
+    let max_y = (work_area.max.y - outer_h - POPUP_WORK_MARGIN).max(min_y);
+    egui::pos2(raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
+}
+
+fn effective_pixels_per_point(ctx: &egui::Context) -> f32 {
+    let zoom = ctx.zoom_factor().max(0.1);
+    if let Some(native) = ctx.input(|i| i.viewport().native_pixels_per_point) {
+        if native > 0.1 {
+            return native * zoom;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(sys_scale) = win32_system_scale_factor() {
+        return sys_scale * zoom;
+    }
+    ctx.pixels_per_point().max(1.0)
+}
+
+#[cfg(windows)]
+fn win32_system_scale_factor() -> Option<f32> {
+    use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let dpi = GetDeviceCaps(Some(hdc), LOGPIXELSX);
+        let _ = ReleaseDC(None, hdc);
+        if dpi > 0 {
+            Some((dpi as f32 / 96.0).max(0.5))
+        } else {
+            None
+        }
+    }
+}
+
+/// Ambil persegi area kerja monitor aktif dalam koordinat point logis egui (bebas dari taskbar,
+/// dan tetap akurat meskipun jendela utama tersembunyi di system tray `--tray`).
+fn monitor_work_area_points(
+    ctx: &egui::Context,
+    root_visible: bool,
+    anchor_pt: Option<egui::Pos2>,
+) -> egui::Rect {
+    let ppp = effective_pixels_per_point(ctx);
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            MONITOR_DEFAULTTOPRIMARY,
+        };
+
+        let target_pt = anchor_pt.or_else(|| {
+            if root_visible {
+                ctx.input(|i| i.viewport().outer_rect).map(|r| r.center())
+            } else {
+                None
+            }
+        });
+        let hmon = unsafe {
+            if let Some(pt) = target_pt {
+                MonitorFromPoint(
+                    POINT {
+                        x: (pt.x * ppp).round() as i32,
+                        y: (pt.y * ppp).round() as i32,
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                )
+            } else {
+                MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+            }
+        };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+            let w = mi.rcWork;
+            if w.right > w.left && w.bottom > w.top {
+                return egui::Rect::from_min_max(
+                    egui::pos2(w.left as f32 / ppp, w.top as f32 / ppp),
+                    egui::pos2(w.right as f32 / ppp, w.bottom as f32 / ppp),
+                );
+            }
+        }
+    }
+    let _ = (root_visible, anchor_pt, ppp);
+    if let Some(sz) = ctx.input(|i| i.viewport().monitor_size) {
+        if sz.x > 0.0 && sz.y > 0.0 {
+            return egui::Rect::from_min_size(egui::Pos2::ZERO, sz);
+        }
+    }
+    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))
+}
+
+/// Status yang dihitung "berjalan" — sama dengan `activeCount` C# (`MainForm.cs:1087`).
+fn is_running(item: &DownloadItem) -> bool {
+    item.status == status::DOWNLOADING || item.status == status::CONNECTING
+}
+
+/// Hitung jumlah item per kategori/status untuk badge angka di sidebar ABDM.
+fn category_count(items: &[DownloadItem], category: &str) -> usize {
+    match category {
+        "All Downloads" => items.len(),
+        "Finished" => items
+            .iter()
+            .filter(|it| it.status == status::COMPLETED)
+            .count(),
+        "Unfinished" => items
+            .iter()
+            .filter(|it| it.status != status::COMPLETED)
+            .count(),
+        _ => items
+            .iter()
+            .filter(|it| it.category.eq_ignore_ascii_case(category))
+            .count(),
+    }
+}
+
+/// Pil utilitas di kanan bilah header (Theme: Dark / White).
+fn header_pill_button(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    icon_name: &str,
+    label: &str,
+) -> egui::Response {
+    let w = (label.len() as f32 * 6.8 + 40.0).max(74.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+
+    painter.rect_filled(
+        rect,
+        14.0,
+        if hovered { p.hover_wash } else { p.bg_surface },
+    );
+    painter.rect_stroke(
+        rect,
+        14.0,
+        egui::Stroke::new(1.0, if hovered { p.border_strong } else { p.border_subtle }),
+        egui::StrokeKind::Inside,
+    );
+
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.min.x + 15.0, rect.center().y),
+        egui::vec2(13.0, 13.0),
+    );
+    icons::draw_icon(
+        painter,
+        icon_rect,
+        icon_name,
+        if hovered { p.accent_on_surface } else { p.text_secondary },
+    );
+    painter.text(
+        egui::pos2(rect.min.x + 28.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(11.5),
+        if hovered { p.text_primary } else { p.text_secondary },
+    );
+    resp
+}
+
+/// Brand emblem logo resmi HyperFetch di kiri header (identik dengan ikon tray/window/installer,
+/// sambil tetap menjaga piksel `(5, 5)` sebagai `bg_canvas` polos).
+fn draw_header_brand(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    emblem_tex: Option<&egui::TextureHandle>,
+) {
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        if let Some(tex) = emblem_tex {
+            ui.image((tex.id(), egui::vec2(24.0, 24.0)));
+        } else {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+            icons::draw_icon(ui.painter(), rect.shrink(2.0), "arrow_down", p.accent_cyan);
+        }
+        ui.label(
+            egui::RichText::new("HyperFetch")
+                .size(14.0)
+                .color(p.text_primary)
+                .strong(),
+        );
+    });
+}
+
+/// Temukan direktori aplikasi & folder `extension\` unpacked untuk panduan Chrome Extension.
+fn resolve_extension_dirs() -> (std::path::PathBuf, std::path::PathBuf, bool) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let mut candidates = Vec::new();
+    if let Some(ref d) = exe_dir {
+        candidates.push(d.clone());
+    }
+    let app_dir = crate::storage::StorageManager::base_app_dir();
+    if !candidates.contains(&app_dir) {
+        candidates.push(app_dir.clone());
+    }
+    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+        let std_dir = std::path::PathBuf::from(la).join("HyperFetch");
+        if !candidates.contains(&std_dir) {
+            candidates.push(std_dir);
+        }
+    }
+
+    for dir in &candidates {
+        let ext = dir.join("extension");
+        if ext.join("manifest.json").is_file() {
+            return (dir.clone(), ext, true);
+        }
+    }
+
+    let fallback = exe_dir.unwrap_or(app_dir);
+    let ext = fallback.join("extension");
+    (fallback, ext, false)
+}
+
+/// Satu baris kategori/status di sidebar kiri gaya ABDM (pil terpilih + bar aksen kiri 3px +
+/// chevron opsional + ikon vektor + label + hitungan kanan).
+/// Mengembalikan `(row_clicked, chevron_clicked)`.
+fn draw_rail_row(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    category: &str,
+    count: usize,
+    selected: bool,
+    indented: bool,
+    chevron_icon: Option<&str>,
+) -> (bool, bool) {
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+
+    if selected {
+        painter.rect_filled(rect, 7.0, p.bg_selected);
+        let accent = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x + 2.0, rect.min.y + 5.0),
+            egui::vec2(3.0, rect.height() - 10.0),
+        );
+        painter.rect_filled(accent, 1.5, p.accent_primary);
+    } else if hovered {
+        painter.rect_filled(rect, 7.0, p.hover_wash);
+    }
+
+    let indent_px = if indented { 14.0 } else { 0.0 };
+    let chev_hit_max_x = rect.min.x + 22.0;
+
+    if let Some(chev) = chevron_icon {
+        let chev_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + 12.0, rect.center().y),
+            egui::vec2(10.0, 10.0),
+        );
+        icons::draw_icon(painter, chev_rect, chev, p.text_muted);
+    }
+
+    let (icon_name, tint) = icons::category_icon_and_tint(category, p);
+    let icon_x = rect.min.x + 25.0 + indent_px;
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(icon_x, rect.center().y),
+        egui::vec2(14.0, 14.0),
+    );
+    let icon_col = if selected {
+        tint
+    } else if hovered {
+        tint
+    } else {
+        p.text_secondary
+    };
+    icons::draw_icon(painter, icon_rect, icon_name, icon_col);
+
+    painter.text(
+        egui::pos2(icon_x + 14.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        category,
+        egui::FontId::proportional(12.0),
+        if selected || hovered {
+            p.text_primary
+        } else {
+            p.text_secondary
+        },
+    );
+
+    if count > 0 || !indented {
+        painter.text(
+            egui::pos2(rect.max.x - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            count.to_string(),
+            egui::FontId::proportional(11.0),
+            if selected {
+                p.accent_on_surface
+            } else {
+                p.text_muted
+            },
+        );
+    }
+
+    if resp.clicked() {
+        let chev_clicked = chevron_icon.is_some()
+            && resp
+                .interact_pointer_pos()
+                .is_some_and(|pos| pos.x <= chev_hit_max_x);
+        (!chev_clicked, chev_clicked)
+    } else {
+        (false, false)
+    }
+}

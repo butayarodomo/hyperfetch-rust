@@ -1,0 +1,444 @@
+//! Binary utama HyperFetch (`hyperfetch`) — Tahap C: GUI egui + tray.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+//!
+//! Alur paritas C# `src/Program.cs`:
+//! 1. urai argumen lewat [`hyperfetch::app::cli::parse_args`];
+//! 2. `--capture-preview <dir>` belum diimplementasikan di sini (Task 10) — cetak pesan +
+//!    keluar 0, tanpa window;
+//! 3. named mutex `Local\HyperFetch_SingleInstance_Mutex` (`CreateMutexW` +
+//!    `ERROR_ALREADY_EXISTS`): bila instance lain sudah pegang -> forward url ke
+//!    `POST http://127.0.0.1:<ServerPort>/api/downloads` lalu keluar 0;
+//! 4. instance pertama -> `StorageManager` + `load_config`, terapkan limit kecepatan global,
+//!    buat `DownloadManager` + `LocalApiServer` + tray, jalankan GUI eframe. Pada
+//!    `--tray`/`--hidden`/... window dibuat **tidak terlihat** (`with_visible(false)`) tetapi
+//!    loop tetap jalan sampai `TrayCommand::Exit` (`Models.cs:98-131`).
+//!
+//! Catatan: mutex memakai crate `windows` (bukan `windows-sys`) karena crate itu sudah menjadi
+//! dependensi proyek (dipakai `src_rust/integrity.rs`); mekanisme Win32-nya identik.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use hyperfetch::app::cli::parse_args;
+use hyperfetch::app::manager::DownloadManager;
+use hyperfetch::bridge::server::{LocalApiServer, LocalApiServerHandle};
+use hyperfetch::gui::app::{HyperFetchApp, WINDOW_SIZE};
+use hyperfetch::gui::tray::{
+    preferred_tray_icon_size, request_show_dashboard, set_tray_wakeup, start_tray, stop_tray,
+    TrayCommand,
+};
+use hyperfetch::gui::{icon, platform, theme, viewmodel::parse_start_hidden};
+use hyperfetch::limiter::GlobalSpeedLimiter;
+use hyperfetch::storage::StorageManager;
+
+fn main() {
+    platform::install_crash_hook("HyperFetch");
+    // C# `Main(string[] args)` menerima args TANPA nama exe.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = parse_args(&args);
+
+    // (2) Mode capture-preview: render 8 berkas preview offscreen, TANPA jendela.
+    if let Some(dir) = cli.capture_preview.clone() {
+        let ctx = egui::Context::default();
+        match hyperfetch::gui::capture::capture_all(std::path::Path::new(&dir), &ctx) {
+            Ok(files) => {
+                println!(
+                    "HyperFetch Rust {}: --capture-preview menulis {} berkas ke {}",
+                    env!("CARGO_PKG_VERSION"),
+                    files.len(),
+                    dir.display()
+                );
+                for path in &files {
+                    println!("  {}", path.display());
+                }
+                let _ = std::io::stdout().flush();
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("HyperFetch: --capture-preview gagal - {err}");
+                let _ = std::io::stdout().flush();
+                std::process::exit(3);
+            }
+        }
+    }
+
+    // (3) single-instance.
+    if !acquire_singleton() {
+        if let Some(url) = cli.url.as_deref() {
+            forward_url(url);
+        } else if !parse_start_hidden(&args) {
+            signal_existing_instance();
+        }
+        std::process::exit(0);
+    }
+
+    // (4) instance pertama: GUI. `--tray`/`--hidden`/... = mulai tersembunyi.
+    let hidden = parse_start_hidden(&args);
+    if let Err(err) = run_gui(cli.url.clone(), hidden) {
+        eprintln!("HyperFetch: gagal menjalankan GUI - {err}");
+        std::process::exit(1);
+    }
+}
+
+/// Wrapper `eframe::App`: memompa tray + logika latar belakang baik saat window terlihat
+/// maupun saat tersembunyi (`--tray` atau setelah tombol X close-to-tray), dan menerjemahkan
+/// permintaan restore menjadi `ViewportCommand` (`RestoreFromTray`, C# `:611-619`).
+struct GuiRunner {
+    app: HyperFetchApp,
+    /// Runtime tokio hidup selama window hidup; `tokio::spawn` dari manager butuh konteks ini.
+    runtime: tokio::runtime::Runtime,
+    /// Bridge HTTP; di-shutdown saat keluar eksplisit.
+    api: Option<LocalApiServerHandle>,
+    /// Permintaan tampilkan dashboard dari instance kedua (lewat named event).
+    wake_requested: Arc<AtomicBool>,
+    /// Counter frame awal untuk memaksa `Visible(false)` ulang setelah `eframe`
+    /// memanggil `window.set_visible(true)` pada `post_rendering` frame pertama (`--tray`).
+    hide_enforce_frames: u8,
+    /// Listener thread named event single-instance (Windows).
+    #[cfg(windows)]
+    wake_listener: Option<WakeListener>,
+}
+
+impl GuiRunner {
+    fn shutdown_background(&mut self) {
+        #[cfg(windows)]
+        if let Some(mut listener) = self.wake_listener.take() {
+            listener.shutdown();
+        }
+        stop_tray();
+        if let Some(api) = self.api.take() {
+            self.runtime.block_on(api.shutdown());
+        }
+    }
+}
+
+impl eframe::App for GuiRunner {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Tombol X / Alt+F4 menyembunyikan window ke tray, kecuali Exit eksplisit diminta.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.app.shell().exit_requested {
+            if self.app.hide_to_tray() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+        if self.wake_requested.swap(false, Ordering::AcqRel) {
+            self.hide_enforce_frames = 0;
+            self.app.handle_tray_event(TrayCommand::OpenDashboard);
+        }
+
+        // Manager memanggil `tokio::spawn`; masuk ke konteks runtime sebelum tick.
+        let guard = self.runtime.enter();
+        self.app.tick_background(ctx);
+        drop(guard);
+
+        if self.app.take_restore_request() {
+            self.hide_enforce_frames = 0;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        } else if !self.app.shell().ui.dashboard_visible() {
+            if self.hide_enforce_frames > 0
+                || ctx.input(|i| i.viewport().visible()) == Some(true)
+            {
+                self.hide_enforce_frames = self.hide_enforce_frames.saturating_sub(1);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.request_repaint();
+            }
+            if self.app.take_popup_wake() {
+                // Bangunkan `ui()` sementara root tetap tersembunyi di tray untuk memunculkan
+                // child OS viewport baru; sesudahnya `is_viewport_or_descendant_visible` menjaganya hidup.
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                ctx.request_repaint();
+            } else if self.app.has_active_popups() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            }
+        }
+
+        if self.app.shell().exit_requested {
+            self.shutdown_background();
+            ctx.request_repaint();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let guard = self.runtime.enter();
+        if self.app.shell().ui.dashboard_visible() {
+            self.app.draw_visible(ui);
+        } else {
+            self.app.draw_popups_only(ui);
+        }
+        drop(guard);
+        if self.app.shell().exit_requested {
+            let ctx = ui.ctx().clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.shutdown_background();
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.shutdown_background();
+    }
+}
+
+/// Jalankan GUI: config + limit + manager + bridge + tray + window eframe.
+/// `startup_url` (bila ada) diantrekan — paritas `ProcessCommandLineArgs` C#.
+fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
+    let base_dir = StorageManager::base_app_dir();
+    let cfg = StorageManager::with_base(&base_dir).load_config();
+    GlobalSpeedLimiter::set_limit_kbps(cfg.speed_limit_kbps);
+    if !cfg.theme_mode.trim().is_empty() {
+        theme::set_mode(&cfg.theme_mode);
+    }
+
+    let port = cfg.server_port.clamp(1, u16::MAX as i32) as u16;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| err.to_string())?;
+    let manager = Arc::new(DownloadManager::new(cfg.clone(), base_dir));
+
+    let api = {
+        let manager = manager.clone();
+        let cfg = cfg.clone();
+        runtime.block_on(async move { LocalApiServer::new(port, manager, cfg).try_start().await })
+    };
+    let api = match api {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!(
+                "HyperFetch: gagal memulai bridge di port {port} - port sedang dipakai atau tidak bisa dibind ({err})"
+            );
+            std::process::exit(2);
+        }
+    };
+
+    let (app_icon_rgba, icon_w, icon_h) = icon::app_icon_rgba(64);
+
+    // Tray opsional: kegagalan (tanpa sesi desktop) cukup dilaporkan, GUI tetap jalan.
+    let tray_rx = {
+        let (rgba, _, _) = icon::app_icon_rgba(preferred_tray_icon_size());
+        match start_tray(rgba, cfg.server_port) {
+            Ok(rx) => Some(rx),
+            Err(err) => {
+                eprintln!("HyperFetch: tray tidak tersedia - {err}");
+                None
+            }
+        }
+    };
+
+    let app = HyperFetchApp::new(manager.clone(), cfg.clone(), hidden, tray_rx);
+    if let Some(url) = startup_url.as_deref() {
+        let _guard = runtime.enter();
+        let _ = manager.add_url(url, None);
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("HyperFetch")
+            .with_icon(Arc::new(egui::IconData {
+                rgba: app_icon_rgba,
+                width: icon_w,
+                height: icon_h,
+            }))
+            .with_inner_size([WINDOW_SIZE.0, WINDOW_SIZE.1])
+            // `--tray`: sembunyikan sejak awal + paksa ulang di `logic` setelah frame pertama `eframe`.
+            .with_visible(!hidden),
+        wgpu_options: platform::safe_wgpu_configuration(),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "HyperFetch",
+        options,
+        Box::new(move |cc| {
+            platform::attach_wgpu_diagnostics(cc.wgpu_render_state.as_ref());
+            set_tray_wakeup(cc.egui_ctx.clone());
+            let wake_requested = Arc::new(AtomicBool::new(false));
+            #[cfg(windows)]
+            let wake_listener =
+                spawn_wake_listener(cc.egui_ctx.clone(), wake_requested.clone());
+            Ok(Box::new(GuiRunner {
+                app,
+                runtime,
+                api: Some(api),
+                wake_requested,
+                hide_enforce_frames: if hidden { 3 } else { 0 },
+                #[cfg(windows)]
+                wake_listener,
+            }))
+        }),
+    )
+    .map_err(|err| err.to_string())?;
+
+    Ok(())
+}
+
+/// Forward url ke instance yang sudah jalan (paritas `ForwardUrlToRunningInstance` C#).
+/// Port dari `config.json` (`ServerPort`). Semua error ditelan.
+fn forward_url(url: &str) {
+    let cfg = StorageManager::with_base(StorageManager::base_app_dir()).load_config();
+    let target = format!("http://127.0.0.1:{}/api/downloads", cfg.server_port);
+    let body = serde_json::json!({ "url": url }).to_string();
+
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+
+    let client = hyperfetch::engine::http::build_client();
+    let _ = runtime.block_on(async move {
+        client
+            .post(&target)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(Duration::from_secs(3))
+            .body(body)
+            .send()
+            .await
+    });
+}
+
+/// Nama mutex single-instance default (paritas `Program.MutexName` C#).
+#[cfg(windows)]
+const MUTEX_NAME_DEFAULT: &str = "Local\\HyperFetch_SingleInstance_Mutex";
+
+/// Nama mutex yang dipakai: `HYPERFETCH_MUTEX_NAME` bila diisi (dipakai untuk mengumpulkan
+/// bukti manual di mesin yang sudah menjalankan aplikasi C# terpasang, yang memegang mutex
+/// default); kalau tidak, [`MUTEX_NAME_DEFAULT`].
+#[cfg(windows)]
+fn mutex_name() -> String {
+    std::env::var("HYPERFETCH_MUTEX_NAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| MUTEX_NAME_DEFAULT.to_string())
+}
+
+/// `true` bila proses ini instance pertama (mutex baru dibuat). Bila instance lain sudah
+/// memegang mutex yang sama, Win32 mengembalikan handle valid dengan
+/// `GetLastError() == ERROR_ALREADY_EXISTS`.
+#[cfg(windows)]
+fn acquire_singleton() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let mut name_utf16: Vec<u16> = mutex_name().encode_utf16().collect();
+    name_utf16.push(0);
+
+    // binitialowner = TRUE (paritas `new Mutex(true, ...)`). Handle SENGAJA tidak ditutup
+    // supaya mutex tetap dipegang seumur proses; kalau ditutup, instance lain bisa masuk.
+    match unsafe { CreateMutexW(None, true, PCWSTR(name_utf16.as_ptr())) } {
+        Ok(_handle) => (unsafe { GetLastError() }) != ERROR_ALREADY_EXISTS,
+        // Gagal membuat mutex (sangat jarang): perlakukan sebagai instance tunggal
+        // supaya aplikasi tetap bisa jalan, paritas semangat C#.
+        Err(_) => true,
+    }
+}
+
+/// Non-Windows: tidak ada single-instance (Tahap B hanya Windows).
+#[cfg(not(windows))]
+fn acquire_singleton() -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn wake_event_name() -> String {
+    format!("{}_Wake", mutex_name())
+}
+
+#[cfg(windows)]
+fn signal_existing_instance() {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+
+    let wide: Vec<u16> = wake_event_name()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(handle) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) {
+            let _ = SetEvent(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+    let _ = request_show_dashboard();
+}
+
+#[cfg(not(windows))]
+fn signal_existing_instance() {
+    let _ = request_show_dashboard();
+}
+
+#[cfg(windows)]
+struct WakeListener {
+    handle_raw: isize,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl WakeListener {
+    fn shutdown(&mut self) {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Threading::SetEvent;
+
+        self.stop.store(true, Ordering::Release);
+        let handle = HANDLE(self.handle_raw as *mut c_void);
+        unsafe {
+            let _ = SetEvent(handle);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_wake_listener(ctx: egui::Context, wake_flag: Arc<AtomicBool>) -> Option<WakeListener> {
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+    let wide: Vec<u16> = wake_event_name()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { CreateEventW(None, false, false, PCWSTR(wide.as_ptr())) }.ok()?;
+    let handle_raw = handle.0 as isize;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+
+    let thread = std::thread::Builder::new()
+        .name("hyperfetch-wake".to_string())
+        .spawn(move || loop {
+            let res = unsafe { WaitForSingleObject(HANDLE(handle_raw as *mut c_void), INFINITE) };
+            if stop_clone.load(Ordering::Acquire) || res != WAIT_OBJECT_0 {
+                break;
+            }
+            wake_flag.store(true, Ordering::Release);
+            ctx.request_repaint();
+        })
+        .ok();
+
+    if thread.is_none() {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+
+    Some(WakeListener {
+        handle_raw,
+        stop,
+        thread,
+    })
+}
