@@ -1,3 +1,4 @@
+#![cfg(windows)]
 //! Test integrasi Tahap D (Task 5): biner `setup`.
 //!
 //! Menjalankan `env!("CARGO_BIN_EXE_setup")` di direktori scratch (`std::env::temp_dir()`),

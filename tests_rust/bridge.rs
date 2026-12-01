@@ -26,12 +26,9 @@ use hyperfetch::models::{status, AppConfig};
 
 use servers::FeatureServer;
 
-/// Direktori scratch segar per-test di `$TEMP/hf_rust_tests/<tag>`.
+/// Direktori scratch segar per-test di `std::env::temp_dir()/hf_rust_tests/<tag>`.
 fn scratch(tag: &str) -> PathBuf {
-    let base = std::env::var("TEMP")
-        .or_else(|_| std::env::var("TMPDIR"))
-        .expect("TEMP/TMPDIR harus ada");
-    let d = PathBuf::from(base).join("hf_rust_tests").join(tag);
+    let d = std::env::temp_dir().join("hf_rust_tests").join(tag);
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

@@ -59,7 +59,7 @@ source scripts/rust-env.sh
 cargo build --release --locked
 ```
 
-### Full Packaging Build (`scripts/build-rust.sh`)
+### Full Packaging Build — Windows (`scripts/build-rust.sh`)
 
 ```bash
 bash scripts/build-rust.sh
@@ -73,6 +73,24 @@ To embed a fresh `payload.zip` into `setup` (`HyperFetch_Setup.exe`), pack the s
 ./target/release/setup.exe --pack-payload payload.zip
 cargo build --release --locked --bin setup
 ```
+
+### Linux Native Build & `.deb` Installer (`scripts/build-deb.sh`)
+
+On Debian / Ubuntu (`amd64` / `arm64`, Wayland & X11):
+
+```bash
+bash scripts/build-deb.sh
+```
+
+This compiles `hyperfetch`, `hf_host`, and `hf_extinstaller` in release mode, generates Freedesktop hicolor PNG icons (`16`–`512px`), stages `/usr/bin/hyperfetch`, `/usr/lib/hyperfetch/hf_host`, `/usr/share/hyperfetch/extension/`, `.desktop` entry, and system-wide Chromium/Chrome/Edge/Brave Native Messaging Host manifests (`/etc/*/native-messaging-hosts/com.hyperfetch.host.json`), and outputs `dist-linux/hyperfetch_<version>_<arch>.deb`.
+
+Install the `.deb`:
+
+```bash
+sudo dpkg -i dist-linux/hyperfetch_1.3.0_amd64.deb
+```
+
+User configuration and download history on Linux are stored in `~/.config/hyperfetch/` (override with `HYPERFETCH_DATA_DIR`).
 
 ---
 

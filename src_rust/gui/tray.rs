@@ -266,41 +266,283 @@ pub fn set_tooltip(text: &str) -> std::io::Result<()> {
     win32::set_tooltip(text)
 }
 
-/// Tray hanya ada di Windows; di platform lain pemanggil mendapat `Err` yang jelas.
-#[cfg(not(windows))]
+/// Tray di Linux via StatusNotifierItem (`ksni`); fallback `Err` jika sesi desktop / watcher
+/// tidak tersedia (headless / CI / DE tanpa SNI).
+#[cfg(target_os = "linux")]
+pub fn start_tray(
+    icon_rgba: Vec<u8>,
+    port: i32,
+) -> std::io::Result<std::sync::mpsc::Receiver<TrayCommand>> {
+    linux_tray::start_tray(icon_rgba, port)
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_tray_wakeup(ctx: egui::Context) {
+    linux_tray::set_wakeup_context(ctx);
+}
+
+#[cfg(target_os = "linux")]
+pub fn stop_tray() {
+    linux_tray::stop_tray();
+}
+
+#[cfg(target_os = "linux")]
+pub fn request_show_dashboard() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub fn preferred_tray_icon_size() -> u32 {
+    32
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_tooltip(text: &str) -> std::io::Result<()> {
+    linux_tray::set_tooltip(text)
+}
+
+/// Tray hanya ada di Windows/Linux; di platform lain pemanggil mendapat `Err` yang jelas.
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn start_tray(
     _icon_rgba: Vec<u8>,
     _port: i32,
 ) -> std::io::Result<std::sync::mpsc::Receiver<TrayCommand>> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "tray hanya tersedia di Windows",
+        "tray hanya tersedia di Windows/Linux",
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn set_tray_wakeup(_ctx: egui::Context) {}
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn stop_tray() {}
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn request_show_dashboard() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn preferred_tray_icon_size() -> u32 {
     32
 }
 
-/// Non-Windows: tidak ada ikon tray untuk diperbarui.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn set_tooltip(_text: &str) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "tray hanya tersedia di Windows",
+        "tray hanya tersedia di Windows/Linux",
     ))
+}
+
+#[cfg(target_os = "linux")]
+mod linux_tray {
+    use super::{
+        command_for_id, menu_entries, tooltip_text_detailed, MenuEntry, TrayCommand,
+        DEFAULT_APP_NAME,
+    };
+    use std::io;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::Mutex;
+
+    use ksni::blocking::{Handle, TrayMethods};
+
+    static TRAY_WAKE_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+    static TRAY_HANDLE: Mutex<Option<Handle<HyperFetchTray>>> = Mutex::new(None);
+
+    #[derive(Clone)]
+    struct HyperFetchTray {
+        icon: ksni::Icon,
+        tooltip: String,
+        tx: Sender<TrayCommand>,
+    }
+
+    impl HyperFetchTray {
+        fn send_cmd(&self, cmd: TrayCommand) {
+            let _ = self.tx.send(cmd);
+            if let Ok(guard) = TRAY_WAKE_CTX.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+    impl ksni::Tray for HyperFetchTray {
+        fn id(&self) -> String {
+            "hyperfetch".to_string()
+        }
+
+        fn title(&self) -> String {
+            DEFAULT_APP_NAME.to_string()
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            vec![self.icon.clone()]
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip {
+                title: self.tooltip.clone(),
+                ..Default::default()
+            }
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            self.send_cmd(TrayCommand::OpenDashboard);
+        }
+
+        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+            use ksni::menu::{StandardItem, SubMenu};
+            let mut items = Vec::new();
+            for entry in menu_entries() {
+                match entry {
+                    MenuEntry::Item { id, label } => {
+                        if let Some(cmd) = command_for_id(id) {
+                            items.push(
+                                StandardItem {
+                                    label,
+                                    activate: Box::new(move |tray: &mut Self| tray.send_cmd(cmd)),
+                                    ..Default::default()
+                                }
+                                .into(),
+                            );
+                        }
+                    }
+                    MenuEntry::Submenu { label, items: sub, .. } => {
+                        let sub_items = sub
+                            .into_iter()
+                            .filter_map(|(id, text)| {
+                                command_for_id(id).map(|cmd| {
+                                    StandardItem {
+                                        label: text,
+                                        activate: Box::new(move |tray: &mut Self| {
+                                            tray.send_cmd(cmd);
+                                        }),
+                                        ..Default::default()
+                                    }
+                                    .into()
+                                })
+                            })
+                            .collect();
+                        items.push(
+                            SubMenu {
+                                label,
+                                submenu: sub_items,
+                                ..Default::default()
+                            }
+                            .into(),
+                        );
+                    }
+                    MenuEntry::Separator => {
+                        items.push(ksni::MenuItem::Separator);
+                    }
+                }
+            }
+            items
+        }
+    }
+
+    fn rgba_to_argb_icon(rgba: &[u8]) -> io::Result<ksni::Icon> {
+        if rgba.is_empty() || rgba.len() % 4 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tray: buffer ikon RGBA tidak valid ({} byte)", rgba.len()),
+            ));
+        }
+        let pixels = rgba.len() / 4;
+        let side = (pixels as f64).sqrt().round() as i32;
+        if side <= 0 || (side as usize) * (side as usize) != pixels {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tray: ikon {pixels} piksel bukan persegi"),
+            ));
+        }
+        let mut data = rgba.to_vec();
+        for px in data.chunks_exact_mut(4) {
+            px.rotate_right(1);
+        }
+        Ok(ksni::Icon {
+            width: side,
+            height: side,
+            data,
+        })
+    }
+
+    fn has_session_dbus() -> bool {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
+        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
+            return std::path::Path::new(&rt).join("bus").exists();
+        }
+        false
+    }
+
+    pub(super) fn start_tray(
+        icon_rgba: Vec<u8>,
+        port: i32,
+    ) -> io::Result<Receiver<TrayCommand>> {
+        if !has_session_dbus() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "tray: tidak ada D-Bus session bus",
+            ));
+        }
+        stop_tray();
+        let icon = rgba_to_argb_icon(&icon_rgba)?;
+        let (tx, rx) = mpsc::channel();
+        let tray = HyperFetchTray {
+            icon,
+            tooltip: tooltip_text_detailed(DEFAULT_APP_NAME, 0, 0.0, port),
+            tx,
+        };
+        let handle = tray
+            .spawn()
+            .map_err(|err| io::Error::other(format!("tray: StatusNotifierItem gagal: {err}")))?;
+        if let Ok(mut guard) = TRAY_HANDLE.lock() {
+            *guard = Some(handle);
+        }
+        Ok(rx)
+    }
+
+    pub(super) fn set_wakeup_context(ctx: egui::Context) {
+        if let Ok(mut guard) = TRAY_WAKE_CTX.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    pub(super) fn stop_tray() {
+        if let Ok(mut guard) = TRAY_WAKE_CTX.lock() {
+            *guard = None;
+        }
+        let handle = TRAY_HANDLE.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = handle {
+            handle.shutdown().wait();
+        }
+    }
+
+    pub(super) fn set_tooltip(text: &str) -> io::Result<()> {
+        let guard = TRAY_HANDLE
+            .lock()
+            .map_err(|_| io::Error::other("tray: mutex poisoned"))?;
+        let Some(handle) = guard.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "tray: ikon belum terdaftar",
+            ));
+        };
+        let tip = text.to_string();
+        if handle.update(move |tray| tray.tooltip = tip).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tray: service sudah berhenti",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]

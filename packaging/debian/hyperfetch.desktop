@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Hyperfetch
+GenericName=Download Accelerator
+Comment=Hyperfetch Multi-Segment Download Accelerator
+Exec=/usr/bin/hyperfetch %u
+Icon=hyperfetch
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=true
+StartupWMClass=Hyperfetch
+Keywords=download;manager;accelerator;http;

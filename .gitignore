@@ -9,3 +9,6 @@ HyperFetchHost.json
 *.pdb
 __pycache__/
 *.pyc
+
+dist-linux/
+Hyperfetch.ico

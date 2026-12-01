@@ -14,6 +14,9 @@ pub const ICO_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 /// Ukuran ikon extension persis (`icon16`..`icon128`).
 pub const EXTENSION_ICON_SIZES: [u32; 4] = [16, 32, 48, 128];
 
+/// Ukuran ikon Freedesktop hicolor Linux (`16`..`512` px).
+pub const LINUX_ICON_SIZES: [u32; 7] = [16, 32, 48, 64, 128, 256, 512];
+
 /// Nama berkas ikon standar aplikasi dan shortcut.
 pub const ICO_FILE_NAME: &str = "Hyperfetch.ico";
 
@@ -134,4 +137,17 @@ pub fn write_extension_icons(dir: &Path) -> io::Result<()> {
         save_png(&dir.join(format!("icon{sz}.png")), sz)?;
     }
     Ok(())
+}
+
+/// Tulis set ikon PNG Freedesktop hicolor (`<hicolor_root>/<sz>x<sz>/apps/hyperfetch.png`).
+pub fn write_linux_hicolor_icons(hicolor_root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+    let mut written = Vec::with_capacity(LINUX_ICON_SIZES.len());
+    for &sz in LINUX_ICON_SIZES.iter() {
+        let dir = hicolor_root.join(format!("{sz}x{sz}")).join("apps");
+        fs::create_dir_all(&dir)?;
+        let out = dir.join("hyperfetch.png");
+        save_png(&out, sz)?;
+        written.push(out);
+    }
+    Ok(written)
 }

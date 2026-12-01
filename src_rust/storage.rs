@@ -33,8 +33,12 @@ impl Default for StorageManager {
 }
 
 impl StorageManager {
-    /// Direktori aplikasi = parent dari `std::env::current_exe()`. Kalau exe tidak bisa
-    /// dibaca (jarang), jatuh ke `current_dir()` supaya tetap ada path valid.
+    /// Direktori aplikasi:
+    /// - Windows: parent dari `std::env::current_exe()` (fallback `current_dir()`).
+    /// - Non-Windows (Linux): `HYPERFETCH_DATA_DIR` bila diset, atau direktori exe jika
+    ///   portabel (sudah berisi `config.json`/`downloads.json` dan bisa ditulisi), selain itu
+    ///   direktori XDG (`~/.config/hyperfetch`).
+    #[cfg(windows)]
     pub fn base_app_dir() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
@@ -42,6 +46,49 @@ impl StorageManager {
             }
         }
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    /// Direktori aplikasi di non-Windows (Linux XDG config/data dir).
+    #[cfg(not(windows))]
+    pub fn base_app_dir() -> PathBuf {
+        if let Some(dir) = std::env::var_os("HYPERFETCH_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            let _ = std::fs::create_dir_all(&dir);
+            return dir;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                let has_state = parent.join("config.json").is_file()
+                    || parent.join("downloads.json").is_file();
+                if has_state && Self::dir_is_writable(parent) {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+        let xdg = dirs::config_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+            .map(|d| d.join("hyperfetch"))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let _ = std::fs::create_dir_all(&xdg);
+        xdg
+    }
+
+    #[cfg(not(windows))]
+    fn dir_is_writable(dir: &Path) -> bool {
+        let probe = dir.join(format!(".hf_write_probe_{}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// Instance dengan base = direktori exe (varian produksi).
@@ -88,7 +135,11 @@ impl StorageManager {
     /// Tulis `config.json` (JSON compact `serde_json`). Error I/O ditelan.
     pub fn save_config(&self, config: &AppConfig) {
         if let Ok(json) = serde_json::to_string(config) {
-            let _ = std::fs::write(self.config_path(), json);
+            let path = self.config_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, json);
         }
     }
 
@@ -164,6 +215,11 @@ impl StorageManager {
     /// `sync_all` -> rename (menimpa target tanpa menghapusnya lebih dulu, sehingga tidak
     /// ada jendela di mana target tidak ada). `.tmp` dibersihkan bila rename gagal.
     fn write_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
         let tmp = PathBuf::from(format!("{}.tmp", target.display()));
         {
             let mut f = std::fs::File::create(&tmp)?;

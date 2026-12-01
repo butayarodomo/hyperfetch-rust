@@ -470,7 +470,7 @@ impl DiskGuard {
         };
 
         let free = match available_free_bytes(&root) {
-            Ok(v) => v as i64,
+            Ok(v) => v.min(i64::MAX as u64) as i64,
             // C# menelan kegagalan cek dan tetap mengizinkan unduhan.
             Err(_) => return Ok(-1),
         };
@@ -480,7 +480,11 @@ impl DiskGuard {
         }
 
         let drive = root.to_string_lossy();
-        let drive = drive.trim_end_matches('\\');
+        let drive = if drive == "/" {
+            "/"
+        } else {
+            drive.trim_end_matches('\\')
+        };
         Err(format!(
             "Not enough free disk space on {drive}: {} is needed but only {} is available. \
              Free some space, then press Resume.",
@@ -492,6 +496,7 @@ impl DiskGuard {
 
 /// Akar volume dari sebuah path Windows (`C:\a\b` → `C:\`; UNC `\\srv\share\a` →
 /// `\\srv\share\`). `None` bila path tidak punya prefiks volume (mis. relatif).
+#[cfg(windows)]
 fn drive_root(dir: &Path) -> Option<PathBuf> {
     use std::path::Component;
     match dir.components().next() {
@@ -503,6 +508,18 @@ fn drive_root(dir: &Path) -> Option<PathBuf> {
         Some(Component::RootDir) => Some(PathBuf::from("\\")),
         _ => None,
     }
+}
+
+/// Di non-Windows, naik ke ancestor terdekat yang ada (fallback `/`) agar `statvfs`
+/// memeriksa mount point aktual direktori tujuan.
+#[cfg(not(windows))]
+fn drive_root(dir: &Path) -> Option<PathBuf> {
+    for anc in dir.ancestors() {
+        if anc.exists() && !anc.as_os_str().is_empty() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    Some(PathBuf::from("/"))
 }
 
 /// Ruang bebas tersedia bagi pemanggil di `root` (paritas `DriveInfo.AvailableFreeSpace`
@@ -533,8 +550,28 @@ fn available_free_bytes(root: &Path) -> Result<u64, String> {
     Ok(free)
 }
 
-/// Platform non-Windows tidak dipakai port ini; jangan pernah memblokir unduhan.
-#[cfg(not(windows))]
+/// Ruang bebas tersedia bagi pemanggil di `root` Linux via `libc::statvfs`.
+#[cfg(target_os = "linux")]
+fn available_free_bytes(root: &Path) -> Result<u64, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(root.as_os_str().as_bytes())
+        .map_err(|e| format!("path mengandung NUL byte ({}): {e}", root.display()))?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(format!(
+            "statvfs({}) gagal: {}",
+            root.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+/// Platform non-Windows/non-Linux: jangan pernah memblokir unduhan.
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn available_free_bytes(_root: &Path) -> Result<u64, String> {
     Ok(u64::MAX)
 }

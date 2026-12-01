@@ -631,7 +631,7 @@ impl SetupWizard {
                         .corner_radius(7.0);
                         if ui.add(ext_btn).clicked() {
                             let target = if ext_dir.is_dir() { &ext_dir } else { &install_dir };
-                            let _ = Command::new("explorer.exe").arg(target).spawn();
+                            crate::app::manager::open_in_file_manager(target);
                         }
 
                         let open_btn = egui::Button::new(
@@ -643,7 +643,7 @@ impl SetupWizard {
                         .stroke(Stroke::new(1.0, p.border_subtle))
                         .corner_radius(7.0);
                         if ui.add(open_btn).clicked() {
-                            let _ = Command::new("explorer.exe").arg(&install_dir).spawn();
+                            crate::app::manager::open_in_file_manager(&install_dir);
                         }
                     });
                 });

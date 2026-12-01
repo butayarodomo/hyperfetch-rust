@@ -242,15 +242,32 @@ pub async fn is_daemon_alive(bridge_base: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Spawn daemon `hyperfetch.exe` detached sekali (paritas `EnsureDaemonRunning` `:141-163`).
+/// Spawn daemon `hyperfetch` detached sekali (paritas `EnsureDaemonRunning` `:141-163`).
 /// `true` bila proses terbuat. `exe_hint` memaksa jalur exe; `None` = cari `hyperfetch.exe`
-/// di direktori exe host saat ini. Tidak pernah panic.
+/// (Windows) atau `hyperfetch` di direktori host / `/usr/bin` / `/usr/local/bin` (Linux).
 pub fn spawn_daemon_once(exe_hint: Option<&std::path::Path>) -> bool {
     let candidate = match exe_hint {
         Some(path) => Some(path.to_path_buf()),
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("hyperfetch.exe"))),
+        None => {
+            #[cfg(windows)]
+            {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|dir| dir.join("hyperfetch.exe")))
+            }
+            #[cfg(not(windows))]
+            {
+                let mut candidates = Vec::new();
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        candidates.push(dir.join("hyperfetch"));
+                    }
+                }
+                candidates.push(std::path::PathBuf::from("/usr/bin/hyperfetch"));
+                candidates.push(std::path::PathBuf::from("/usr/local/bin/hyperfetch"));
+                candidates.into_iter().find(|p| p.is_file())
+            }
+        }
     };
     let Some(exe) = candidate else {
         return false;

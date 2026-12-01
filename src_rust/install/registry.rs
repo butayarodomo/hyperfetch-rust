@@ -38,6 +38,7 @@ use crate::storage::{RUN_REG_KEY, RUN_VALUE_NAME};
 /// Windows menerimanya untuk operasi berkas, tetapi nilai registry harus satu bentuk: nilai
 /// autorun lama memakai `\` sehingga perbandingan literal di `should_keep_autostart` gagal dan
 /// entri autorun pengguna ikut terhapus saat upgrade (bug nyata yang ditemukan saat D8).
+#[cfg(windows)]
 fn win_string(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\")
 }

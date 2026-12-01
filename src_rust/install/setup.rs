@@ -23,7 +23,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::extension::{install_and_register_all, RegistryRoot};
-use crate::install::icon::{write_extension_icons, write_multi_size_ico, ICO_FILE_NAME};
+use crate::install::icon::{
+    write_extension_icons, write_linux_hicolor_icons, write_multi_size_ico, ICO_FILE_NAME,
+};
 use crate::install::payload::{extract_payload, pack_payload, PROTECTED_FILES};
 use crate::install::registry::{
     configure_autostart, read_install_location, register_uninstaller, should_keep_autostart,
@@ -81,6 +83,7 @@ Pemakaian:
                                      Copot pemasangan (config.json/downloads.json dipertahankan)
   setup --pack-payload <zip>         Paketkan payload installer dari direktori exe ini
   setup --gen-icon                   Tulis Hyperfetch.ico + ikon extension
+  setup --gen-linux-icons <dir>      Tulis set ikon PNG hicolor (16..512px) ke <dir>
   setup --capture-preview <berkas.jpeg>
                                      Render 1 berkas JPEG pratinjau (keluar 3 bila gagal)
 
@@ -116,6 +119,11 @@ pub enum Command {
     },
     /// `--gen-icon`; paritas `:189-194`.
     GenIcon,
+    /// `--gen-linux-icons <dir>`: tulis set ikon PNG hicolor untuk paket Linux `.deb`.
+    GenLinuxIcons {
+        /// Direktori root tema hicolor keluaran.
+        out_dir: PathBuf,
+    },
     /// `--capture-preview <berkas.jpeg>`; paritas `SetupProgram.cs:606-632`.
     CapturePreview {
         /// Berkas JPEG keluaran.
@@ -144,6 +152,12 @@ pub fn parse_command(args: &[String]) -> Command {
             None => Command::Help,
         },
         "--gen-icon" => Command::GenIcon,
+        "--gen-linux-icons" => match args.get(1) {
+            Some(dir) => Command::GenLinuxIcons {
+                out_dir: PathBuf::from(dir),
+            },
+            None => Command::Help,
+        },
         "--capture-preview" => match args.get(1) {
             Some(file) => Command::CapturePreview {
                 file: PathBuf::from(file),
@@ -193,14 +207,24 @@ fn dir_arg(args: &[String]) -> Option<PathBuf> {
 }
 
 /// Direktori instalasi default — paritas `InstallerEngine.DefaultInstallDir`
-/// (`SetupProgram.cs:21-30`) = `%LOCALAPPDATA%\Programs\HyperFetch`.
+/// (`SetupProgram.cs:21-30`) = `%LOCALAPPDATA%\Programs\HyperFetch` (Windows) atau
+/// `~/.local/share/hyperfetch` (non-Windows).
 pub fn default_install_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(dirs::data_local_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("Programs").join("HyperFetch")
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("Programs").join("HyperFetch")
+    }
+    #[cfg(not(windows))]
+    {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("hyperfetch")
+    }
 }
 
 /// Root registry yang dipakai: `RegistryRoot::Test(<sub>)` bila `HYPERFETCH_REGISTRY_ROOT`
@@ -371,6 +395,16 @@ pub fn run_cli(args: &[String], payload: Option<&[u8]>) -> i32 {
                 0
             }
             Err(err) => fail("--gen-icon", &err),
+        },
+        Command::GenLinuxIcons { out_dir } => match write_linux_hicolor_icons(&out_dir) {
+            Ok(files) => {
+                println!("Ikon Linux hicolor ditulis ({} berkas):", files.len());
+                for file in files {
+                    println!("  {}", file.display());
+                }
+                0
+            }
+            Err(err) => fail("--gen-linux-icons", &err.to_string()),
         },
         Command::CapturePreview { file } => match run_capture_preview(&file) {
             Ok(path) => {
@@ -759,6 +793,7 @@ fn process_image_path(handle: windows::Win32::Foundation::HANDLE) -> Option<Stri
 
 /// Normalisasi path untuk perbandingan: buang prefix `\\?\`, samakan separator ke `\`,
 /// buang separator akhir, huruf kecil.
+#[cfg(windows)]
 fn normalize_path(path: &str) -> String {
     path.trim_start_matches(r"\\?\")
         .replace('/', "\\")
@@ -767,6 +802,7 @@ fn normalize_path(path: &str) -> String {
 }
 
 /// `true` bila `image` (path exe proses) berada di dalam `target` (sudah dinormalisasi).
+#[cfg(windows)]
 fn path_is_inside(image: &str, target: &str) -> bool {
     let image = normalize_path(image);
     image.len() > target.len() && image.starts_with(&format!("{target}\\"))

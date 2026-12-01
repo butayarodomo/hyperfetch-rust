@@ -14,12 +14,9 @@
 
 use std::path::PathBuf;
 
-/// Direktori scratch segar di `$TEMP` (di luar repo, jadi tidak pernah masuk `git status`).
+/// Direktori scratch segar di `std::env::temp_dir()` (di luar repo, jadi tidak pernah masuk `git status`).
 fn scratch() -> PathBuf {
-    let base = std::env::var("TEMP")
-        .or_else(|_| std::env::var("TMPDIR"))
-        .expect("TEMP/TMPDIR harus ada");
-    let d = PathBuf::from(base)
+    let d = std::env::temp_dir()
         .join("hf_rust_tests")
         .join("real_world");
     let _ = std::fs::remove_dir_all(&d);

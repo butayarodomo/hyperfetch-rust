@@ -25,9 +25,10 @@ use hyperfetch::app::cli::parse_args;
 use hyperfetch::app::manager::DownloadManager;
 use hyperfetch::bridge::server::{LocalApiServer, LocalApiServerHandle};
 use hyperfetch::gui::app::{HyperFetchApp, WINDOW_SIZE};
+#[cfg(not(unix))]
+use hyperfetch::gui::tray::request_show_dashboard;
 use hyperfetch::gui::tray::{
-    preferred_tray_icon_size, request_show_dashboard, set_tray_wakeup, start_tray, stop_tray,
-    TrayCommand,
+    preferred_tray_icon_size, set_tray_wakeup, start_tray, stop_tray, TrayCommand,
 };
 use hyperfetch::gui::{icon, platform, theme, viewmodel::parse_start_hidden};
 use hyperfetch::limiter::GlobalSpeedLimiter;
@@ -109,14 +110,14 @@ struct GuiRunner {
     /// Counter frame awal untuk memaksa `Visible(false)` ulang setelah `eframe`
     /// memanggil `window.set_visible(true)` pada `post_rendering` frame pertama (`--tray`).
     hide_enforce_frames: u8,
-    /// Listener thread named event single-instance (Windows).
-    #[cfg(windows)]
+    /// Listener thread wake single-instance (Windows event / Unix socket).
+    #[cfg(any(windows, unix))]
     wake_listener: Option<WakeListener>,
 }
 
 impl GuiRunner {
     fn shutdown_background(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         if let Some(mut listener) = self.wake_listener.take() {
             listener.shutdown();
         }
@@ -129,11 +130,14 @@ impl GuiRunner {
 
 impl eframe::App for GuiRunner {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Tombol X / Alt+F4 menyembunyikan window ke tray, kecuali Exit eksplisit diminta.
+        // Tombol X / Alt+F4 menyembunyikan window ke tray hanya bila tray aktif;
+        // bila tidak ada tray, keluar bersih agar window tidak terjebak tersembunyi.
         if ctx.input(|i| i.viewport().close_requested()) && !self.app.shell().exit_requested {
-            if self.app.hide_to_tray() {
+            if self.app.has_tray() && self.app.hide_to_tray() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                self.app.handle_tray_event(TrayCommand::Exit);
             }
         }
         if self.wake_requested.swap(false, Ordering::AcqRel) {
@@ -269,7 +273,7 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
             platform::attach_wgpu_diagnostics(cc.wgpu_render_state.as_ref());
             set_tray_wakeup(cc.egui_ctx.clone());
             let wake_requested = Arc::new(AtomicBool::new(false));
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             let wake_listener =
                 spawn_wake_listener(cc.egui_ctx.clone(), wake_requested.clone());
             Ok(Box::new(GuiRunner {
@@ -278,7 +282,7 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
                 api: Some(api),
                 wake_requested,
                 hide_enforce_frames: if hidden { 3 } else { 0 },
-                #[cfg(windows)]
+                #[cfg(any(windows, unix))]
                 wake_listener,
             }))
         }),
@@ -351,12 +355,6 @@ fn acquire_singleton() -> bool {
     }
 }
 
-/// Non-Windows: tidak ada single-instance (Tahap B hanya Windows).
-#[cfg(not(windows))]
-fn acquire_singleton() -> bool {
-    true
-}
-
 #[cfg(windows)]
 fn wake_event_name() -> String {
     format!("{}_Wake", mutex_name())
@@ -381,7 +379,145 @@ fn signal_existing_instance() {
     let _ = request_show_dashboard();
 }
 
-#[cfg(not(windows))]
+/// Unix (Linux): single-instance via `flock` pada runtime lockfile + Unix domain socket wake.
+#[cfg(unix)]
+mod unix_singleton {
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    static SINGLETON_LOCK: OnceLock<File> = OnceLock::new();
+
+    fn lock_tag() -> String {
+        let raw = std::env::var("HYPERFETCH_MUTEX_NAME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "hyperfetch".to_string());
+        let cleaned: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if cleaned.is_empty() {
+            "hyperfetch".to_string()
+        } else {
+            cleaned
+        }
+    }
+
+    fn runtime_dir() -> PathBuf {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    fn lock_path() -> PathBuf {
+        runtime_dir().join(format!("hyperfetch-{}.lock", lock_tag()))
+    }
+
+    fn sock_path() -> PathBuf {
+        runtime_dir().join(format!("hyperfetch-{}.sock", lock_tag()))
+    }
+
+    pub(super) fn acquire_singleton() -> bool {
+        let path = lock_path();
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+        else {
+            return true;
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            let _ = SINGLETON_LOCK.set(file);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn signal_existing_instance() {
+        let path = sock_path();
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            let _ = stream.write_all(b"SHOW\n");
+        }
+    }
+
+    pub(super) struct WakeListener {
+        sock_path: PathBuf,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WakeListener {
+        pub(super) fn shutdown(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = UnixStream::connect(&self.sock_path);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            let _ = std::fs::remove_file(&self.sock_path);
+        }
+    }
+
+    pub(super) fn spawn_wake_listener(
+        ctx: egui::Context,
+        wake_flag: Arc<AtomicBool>,
+    ) -> Option<WakeListener> {
+        let path = sock_path();
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).ok()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop.clone();
+
+        let thread = std::thread::Builder::new()
+            .name("hyperfetch-wake".to_string())
+            .spawn(move || {
+                for conn in listener.incoming() {
+                    if stop_clone.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if conn.is_ok() {
+                        wake_flag.store(true, Ordering::Release);
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .ok()?;
+
+        Some(WakeListener {
+            sock_path: path,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+#[cfg(unix)]
+use unix_singleton::{
+    acquire_singleton, signal_existing_instance, spawn_wake_listener, WakeListener,
+};
+
+/// Non-Windows, non-Unix fallback.
+#[cfg(all(not(windows), not(unix)))]
+fn acquire_singleton() -> bool {
+    true
+}
+
+#[cfg(all(not(windows), not(unix)))]
 fn signal_existing_instance() {
     let _ = request_show_dashboard();
 }

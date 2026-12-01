@@ -102,6 +102,14 @@ zip = { version = "0.6", default-features = false, features = ["deflate"] }
 winreg = "0.52"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_Security", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Aktifkan backend Wayland & X11 untuk eframe/winit di Linux (default-features = false di atas).
+eframe = { version = "0.37", default-features = false, features = ["wayland", "x11"] }
+# POSIX statvfs (cek ruang disk bebas) dan flock (single-instance lock).
+libc = "0.2"
+# System tray StatusNotifierItem / AppIndicator (pure Rust lewat zbus/tokio, tanpa GTK/C deps).
+ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio"] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

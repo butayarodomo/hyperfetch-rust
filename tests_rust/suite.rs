@@ -17,10 +17,10 @@ fn tokio_util_cancellation_stub() -> tokio::sync::watch::Receiver<bool> {
 /// `throttles_192kb_at_256kb_per_second` dan membuatnya gagal.
 static LIMITER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Direktori scratch segar per-test di `$TEMP/hf_rust_tests/<tag>`. Dipakai modul test
+/// Direktori scratch segar per-test di `std::env::temp_dir()/hf_rust_tests/<tag>`. Dipakai modul test
 /// engine (mis. `runner_single`) lewat `super::scratch`.
 pub fn scratch(tag: &str) -> std::path::PathBuf {
-    let d = std::path::PathBuf::from(std::env::var("TEMP").unwrap())
+    let d = std::env::temp_dir()
         .join("hf_rust_tests")
         .join(tag);
     let _ = std::fs::remove_dir_all(&d);
@@ -404,7 +404,7 @@ mod integrity_files {
     use hyperfetch::integrity::{DiskGuard, Durability, FileHasher, HashAlgorithmKind, HashExpectation};
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::path::PathBuf::from(std::env::var("TEMP").unwrap()).join("hf_rust_tests");
+        let dir = std::env::temp_dir().join("hf_rust_tests");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         let _ = std::fs::remove_file(&p);
@@ -445,7 +445,7 @@ mod integrity_files {
 
     #[test]
     fn disk_guard_refuses_impossible_transfer() {
-        let dir = std::path::PathBuf::from(std::env::var("TEMP").unwrap());
+        let dir = std::env::temp_dir();
         let free = DiskGuard::check(&dir, 1024).expect("1 KB harus muat");
         assert!(free > 0);
         let err = DiskGuard::check(&dir, i64::MAX / 2).expect_err("transfer absurd harus ditolak");
@@ -465,7 +465,7 @@ mod pe_validation {
     use hyperfetch::pe::validate_completed_binary;
 
     fn tmp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let dir = std::path::PathBuf::from(std::env::var("TEMP").unwrap()).join("hf_rust_tests");
+        let dir = std::env::temp_dir().join("hf_rust_tests");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();
@@ -584,7 +584,7 @@ mod storage {
     use hyperfetch::storage::StorageManager;
 
     fn base(tag: &str) -> std::path::PathBuf {
-        let d = std::path::PathBuf::from(std::env::var("TEMP").unwrap()).join("hf_rust_tests").join(tag);
+        let d = std::env::temp_dir().join("hf_rust_tests").join(tag);
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -677,7 +677,8 @@ mod storage {
         assert!(item.meta_file_path() == ".hyperfetch.json");
     }
 
-    // `base_app_dir` = parent dari `std::env::current_exe()`.
+    // `base_app_dir` = parent dari `std::env::current_exe()` (Windows).
+    #[cfg(windows)]
     #[test]
     fn base_app_dir_is_exe_directory() {
         let exe = std::env::current_exe().unwrap();
@@ -922,7 +923,7 @@ mod probe {
     #[tokio::test]
     async fn probe_always_sends_identity_accept_encoding() {
         let payload = vec![5u8; 64 * 1024];
-        let good = FeatureServer::new(18941, payload.clone(), None, None, 4).await;
+        let good = FeatureServer::new(18954, payload.clone(), None, None, 4).await;
         let _ = probe(&build_client(), &good.url, &Default::default(), 3).await.unwrap();
         let seen = good.accept_encoding_headers();
         assert!(!seen.is_empty(), "FeatureServer harus mencatat request probe");
@@ -931,7 +932,7 @@ mod probe {
                 "probe WAJIB kirim Accept-Encoding: identity, dapat {h:?}");
         }
 
-        let mis = MisbehavingServer::new(18938, payload.clone(), Mode::Normal).await;
+        let mis = MisbehavingServer::new(18953, payload.clone(), Mode::Normal).await;
         let _ = probe(&build_client(), &mis.url, &Default::default(), 3).await.unwrap();
         let seen = mis.accept_encoding_headers();
         assert!(!seen.is_empty(), "MisbehavingServer harus mencatat request probe");
@@ -1246,7 +1247,7 @@ mod runner_single {
     // `Content-Encoding`, dan byte terkompresi TIDAK ditulis ke disk (file tak dibuat).
     #[tokio::test]
     async fn unknown_content_encoding_errors_permanently_without_writing_coded_bytes() {
-        let port = 18932u16;
+        let port = 18955u16;
         let srv = spawn_brotli_lying_server(port).await;
         let dir = super::scratch("run_bad_coding");
         let mut item = DownloadItem::new(&format!("http://127.0.0.1:{port}/payload"));
@@ -1284,7 +1285,7 @@ mod runner_segmented {
         // payload > 2 x MIN_SPLIT (512 KB) supaya pembelahan segmen benar-benar terjadi
         let payload: Vec<u8> = (0..(3 * 1024 * 1024u32)).map(|i| ((i * 7) % 251) as u8).collect();
         let srv =
-            super::servers::FeatureServer::new(18935, payload.clone(), None, Some("\"v1\""), 8).await;
+            super::servers::FeatureServer::new(18960, payload.clone(), None, Some("\"v1\""), 8).await;
         let dir = super::scratch("run_segmented");
         let mut item = DownloadItem::new(&srv.url);
         item.save_path = dir.join("payload.bin").to_string_lossy().into_owned();
@@ -1456,7 +1457,7 @@ mod protocol_matrix {
     // satu koneksi; yang dilarang adalah `Completed` dengan byte teraduk.
     #[tokio::test]
     async fn shifted_ranges_never_produce_a_corrupt_completed_file() {
-        run_mode(super::servers::Mode::Shifted, 18933, "shifted").await;
+        run_mode(super::servers::Mode::Shifted, 18956, "shifted").await;
     }
 
     // `ShortBody` memotong body jauh sebelum akhir range. C# (:1687-1696) mencatat bahwa
@@ -1464,7 +1465,7 @@ mod protocol_matrix {
     // tertulis, jadi `Completed` byte-exact adalah hasil yang benar — dan yang diuji.
     #[tokio::test]
     async fn short_body_is_recoverable_and_ends_byte_exact() {
-        let done = run_mode(super::servers::Mode::ShortBody, 18932, "shortbody").await;
+        let done = run_mode(super::servers::Mode::ShortBody, 18957, "shortbody").await;
         assert_eq!(done.status, status::COMPLETED, "err={:?}", done.error_message);
     }
 
@@ -1473,14 +1474,14 @@ mod protocol_matrix {
     // kegagalan yang lain.
     #[tokio::test]
     async fn chunked_body_lands_byte_exact() {
-        run_mode(super::servers::Mode::Chunked, 18931, "chunked").await;
+        run_mode(super::servers::Mode::Chunked, 18958, "chunked").await;
     }
 
     // Body ter-gzip (`Content-Encoding: gzip`) harus didekode streaming dan mendarat
     // byte-exact, bukan menyimpan byte terkompresi.
     #[tokio::test]
     async fn gzip_body_lands_byte_exact() {
-        run_mode(super::servers::Mode::Gzip, 18930, "gzip").await;
+        run_mode(super::servers::Mode::Gzip, 18959, "gzip").await;
     }
 
     // `Range416` menolak setiap permintaan ber-`Range`: probe tidak boleh mempercayai
@@ -1571,7 +1572,7 @@ mod protocol_matrix {
     async fn forbidden_always_fails_fast_without_retry_storm() {
         let payload: Vec<u8> = (0..(900 * 1024u32)).map(|i| (i % 241) as u8).collect();
         let srv = super::servers::MisbehavingServer::new(
-            18925,
+            18961,
             payload.clone(),
             super::servers::Mode::ForbiddenAlways,
         )
@@ -1826,14 +1827,11 @@ mod concurrency {
                 let path = path.clone();
                 tasks.push(tokio::spawn(async move {
                     let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-                    // `std::os::windows::fs::FileExt::seek_write` = positioned write
-                    // (paritas `write_at` runner: pwrite tanpa menggeser posisi file).
-                    use std::os::windows::fs::FileExt;
                     let chunk = vec![(seg.id % 251) as u8; 4096];
                     let mut off = seg.start_byte as u64;
                     while off <= seg.end_byte as u64 {
                         let n = ((seg.end_byte as u64 - off + 1).min(chunk.len() as u64)) as usize;
-                        f.seek_write(&chunk[..n], off).unwrap();
+                        hyperfetch::engine::runner::write_at(&f, off, &chunk[..n]).unwrap();
                         off += n as u64;
                     }
                 }));
@@ -3717,12 +3715,12 @@ mod native_host {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn download_message_reaches_bridge_end_to_end() {
         let payload: Vec<u8> = (0..(600 * 1024u32)).map(|i| ((i * 3) % 241) as u8).collect();
-        let srv = super::servers::FeatureServer::new(18904, payload.clone(), None, Some("\"v1\""), 8).await;
+        let srv = super::servers::FeatureServer::new(18951, payload.clone(), None, Some("\"v1\""), 8).await;
 
         let dir = super::scratch("native_host_download");
         let cfg = config_for(&dir, 10014);
         let mgr = Arc::new(DownloadManager::new(cfg.clone(), dir.clone()));
-        let handle = LocalApiServer::new(19003, mgr.clone(), cfg).start().await;
+        let handle = LocalApiServer::new(19051, mgr.clone(), cfg).start().await;
         let base = handle.url();
 
         let msg = format!(
@@ -3735,7 +3733,7 @@ mod native_host {
         assert_eq!(v["type"], "download_ack", "reply: {reply}");
         assert_eq!(v["status"], "captured", "reply: {reply}");
 
-        let (code, status_body) = http_get(19003, "/api/downloads").await;
+        let (code, status_body) = http_get(19051, "/api/downloads").await;
         assert_eq!(code, 200);
         let sv: serde_json::Value = serde_json::from_str(&status_body).expect("payload JSON");
         assert!(
@@ -3755,12 +3753,12 @@ mod native_host {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn download_with_url_but_unknown_type_is_forwarded() {
         let payload: Vec<u8> = (0..(64 * 1024u32)).map(|i| ((i * 7) % 251) as u8).collect();
-        let srv = super::servers::FeatureServer::new(18904, payload.clone(), None, Some("\"v1\""), 4).await;
+        let srv = super::servers::FeatureServer::new(18952, payload.clone(), None, Some("\"v1\""), 4).await;
 
         let dir = super::scratch("native_host_weird_url");
         let cfg = config_for(&dir, 10015);
         let mgr = Arc::new(DownloadManager::new(cfg.clone(), dir.clone()));
-        let handle = LocalApiServer::new(19004, mgr.clone(), cfg).start().await;
+        let handle = LocalApiServer::new(19052, mgr.clone(), cfg).start().await;
         let base = handle.url();
 
         let msg = format!(
@@ -3773,7 +3771,7 @@ mod native_host {
         assert_eq!(v["type"], "download_ack", "reply: {reply}");
         assert_eq!(v["status"], "captured", "reply: {reply}");
 
-        let (code, status_body) = http_get(19004, "/api/downloads").await;
+        let (code, status_body) = http_get(19052, "/api/downloads").await;
         assert_eq!(code, 200);
         let sv: serde_json::Value = serde_json::from_str(&status_body).expect("payload JSON");
         assert!(
@@ -3790,7 +3788,7 @@ mod native_host {
         let dir = super::scratch("native_host_excluded");
         let cfg = config_for(&dir, 10016);
         let mgr = Arc::new(DownloadManager::new(cfg.clone(), dir.clone()));
-        let handle = LocalApiServer::new(19002, mgr.clone(), cfg).start().await;
+        let handle = LocalApiServer::new(19053, mgr.clone(), cfg).start().await;
         let base = handle.url();
 
         let reply = handle_message(
@@ -3839,9 +3837,16 @@ mod native_host {
     /// Proses di-spawn detached dan TIDAK ditunggu, jadi test tidak menggantung.
     #[test]
     fn spawn_daemon_once_uses_exe_hint() {
+        #[cfg(windows)]
         let real = std::path::Path::new("C:/Windows/System32/whoami.exe");
-        assert!(spawn_daemon_once(Some(real)), "whoami.exe yang ada harus ter-spawn");
-        let missing = std::path::Path::new("C:/tidak-ada/xxx.exe");
+        #[cfg(not(windows))]
+        let real = if std::path::Path::new("/bin/true").is_file() {
+            std::path::Path::new("/bin/true")
+        } else {
+            std::path::Path::new("/usr/bin/true")
+        };
+        assert!(spawn_daemon_once(Some(real)), "executable yang ada harus ter-spawn");
+        let missing = std::path::Path::new("/tidak-ada/xxx.exe");
         assert!(!spawn_daemon_once(Some(missing)), "exe hilang harus false");
     }
 }
@@ -6925,6 +6930,7 @@ mod install_payload {
     }
 }
 
+#[cfg(windows)]
 mod install_shortcut {
     use hyperfetch::install::shortcut::{
         create_shortcut, desktop_lnk, notify_shell_icon_refresh, read_shortcut, start_menu_dir,
@@ -8334,5 +8340,109 @@ mod completion_100_regression_tests {
         assert!(out.error_message.is_none());
         assert_eq!(std::fs::read(&out.save_path).unwrap(), *payload);
         srv.abort();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_support {
+    use hyperfetch::extension::{
+        host_manifest_json, install_and_register_all, read_registered_manifest, RegistryRoot,
+        FIXED_EXTENSION_ID, LINUX_USER_BROWSER_DIRS,
+    };
+    use hyperfetch::install::icon::{write_linux_hicolor_icons, LINUX_ICON_SIZES};
+    use hyperfetch::install::shortcut::{create_shortcut, read_shortcut, APP_DESC};
+    use hyperfetch::integrity::DiskGuard;
+    use hyperfetch::storage::StorageManager;
+
+    #[test]
+    fn storage_base_app_dir_honors_env_and_xdg_default() {
+        let scratch = super::scratch("linux_storage_env");
+        unsafe {
+            std::env::set_var("HYPERFETCH_DATA_DIR", &scratch);
+        }
+        let resolved = StorageManager::base_app_dir();
+        unsafe {
+            std::env::remove_var("HYPERFETCH_DATA_DIR");
+        }
+        assert_eq!(resolved, scratch);
+        let default_dir = StorageManager::base_app_dir();
+        assert!(
+            default_dir.ends_with("hyperfetch"),
+            "default linux dir harus berakhiran hyperfetch, dapat {}",
+            default_dir.display()
+        );
+    }
+
+    #[test]
+    fn disk_guard_uses_real_statvfs_on_linux() {
+        let dir = std::env::temp_dir();
+        let free = DiskGuard::check(&dir, 1024).expect("1 KB harus cukup di /tmp");
+        assert!(free > 1024);
+        let err = DiskGuard::check(&dir, i64::MAX / 2)
+            .expect_err("permintaan i64::MAX/2 harus ditolak statvfs");
+        assert!(err.contains("Not enough free disk space"), "err={err}");
+    }
+
+    #[test]
+    fn posix_host_manifest_preserves_forward_slashes() {
+        let json_str = host_manifest_json(
+            std::path::Path::new("/usr/lib/hyperfetch/hf_host"),
+            FIXED_EXTENSION_ID,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        let v: serde_json::Value = serde_json::from_str(&json_str).expect("manifest JSON valid");
+        assert_eq!(v["path"], "/usr/lib/hyperfetch/hf_host");
+        assert_eq!(v["type"], "stdio");
+        assert_eq!(v["name"], "com.hyperfetch.host");
+    }
+
+    #[test]
+    fn install_and_register_all_writes_linux_browser_manifests() {
+        let scratch = super::scratch("linux_ext_reg");
+        let sub = format!("linux-test-{}", std::process::id());
+        let root = RegistryRoot::Test(sub.clone());
+
+        let summary = install_and_register_all(&scratch, root.clone())
+            .expect("install_and_register_all Linux harus sukses");
+        assert!(summary.contains(FIXED_EXTENSION_ID), "summary: {summary}");
+
+        for (browser, _) in LINUX_USER_BROWSER_DIRS {
+            let reg_path = read_registered_manifest(&root, browser)
+                .unwrap_or_else(|| panic!("manifest {browser} harus tertulis"));
+            let text = std::fs::read_to_string(&reg_path).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["name"], "com.hyperfetch.host");
+        }
+
+        let test_root = std::env::temp_dir()
+            .join("hyperfetch_test_native_hosts")
+            .join(&sub);
+        let _ = std::fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn desktop_shortcut_round_trips_on_linux() {
+        let scratch = super::scratch("linux_desktop");
+        let desktop = scratch.join("hyperfetch.desktop");
+        let target = std::path::PathBuf::from("/usr/bin/hyperfetch");
+        let work = std::path::PathBuf::from("/tmp");
+        create_shortcut(&desktop, &target, &work, None, APP_DESC)
+            .expect("create_shortcut .desktop harus sukses");
+        let info = read_shortcut(&desktop).expect("read_shortcut .desktop harus sukses");
+        assert_eq!(info.target, target);
+        assert_eq!(info.working_dir, work);
+        assert_eq!(info.description, APP_DESC);
+    }
+
+    #[test]
+    fn hicolor_icons_generate_all_linux_sizes() {
+        let scratch = super::scratch("linux_hicolor");
+        let written = write_linux_hicolor_icons(&scratch)
+            .expect("write_linux_hicolor_icons harus sukses");
+        assert_eq!(written.len(), LINUX_ICON_SIZES.len());
+        for (path, &sz) in written.iter().zip(LINUX_ICON_SIZES.iter()) {
+            let (w, h) = image::image_dimensions(path).expect("dimensi PNG valid");
+            assert_eq!((w, h), (sz, sz), "ukuran {}", path.display());
+        }
     }
 }

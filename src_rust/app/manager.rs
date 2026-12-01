@@ -663,6 +663,49 @@ fn open_native(save_path: &str, folder: bool) {
     let _ = command.spawn();
 }
 
-/// Di platform non-Windows tidak ada `explorer`/`cmd`: no-op (aksi tetap `true`).
+/// Buka direktori/berkas dengan file manager OS (`explorer.exe` di Windows, `xdg-open` di Linux/Unix).
+pub fn open_in_file_manager(target: &Path) {
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer.exe").arg(target).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+/// Di platform non-Windows: buka berkas atau folder induknya lewat `xdg-open`.
 #[cfg(not(windows))]
-fn open_native(_save_path: &str, _folder: bool) {}
+fn open_native(save_path: &str, folder: bool) {
+    use std::process::{Command, Stdio};
+    let trimmed = save_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = Path::new(trimmed);
+    let target = if folder {
+        if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        }
+    } else {
+        path
+    };
+    if !target.exists() {
+        return;
+    }
+    let _ = Command::new("xdg-open")
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}

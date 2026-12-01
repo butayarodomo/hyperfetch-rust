@@ -461,6 +461,11 @@ impl HyperFetchApp {
         &self.shell
     }
 
+    /// `true` bila ikon system tray aktif dan siap menerima perintah restore/exit.
+    pub fn has_tray(&self) -> bool {
+        self.tray_rx.is_some()
+    }
+
     /// Terapkan event tray ke state murni lalu jalankan efek nyata (viewport command
     /// dikirim di `update`, manager/limiter langsung).
     pub fn handle_tray_event(&mut self, ev: TrayCommand) -> TrayEffect {
@@ -1400,8 +1405,11 @@ impl HyperFetchApp {
                                 "Ready (manifest.json found · Extension ID: {})",
                                 crate::extension::FIXED_EXTENSION_ID
                             )
-                        } else {
+                        } else if cfg!(windows) {
                             "manifest.json not found in this folder — run HyperFetch_Setup.exe to extract extension files."
+                                .to_string()
+                        } else {
+                            "manifest.json not found — reinstall the hyperfetch .deb package or check /usr/share/hyperfetch/extension."
                                 .to_string()
                         };
                         ui.label(egui::RichText::new(status_hint).size(10.5).color(p.text_muted));
@@ -1419,7 +1427,11 @@ impl HyperFetchApp {
                         "1. Open chrome://extensions in Google Chrome (or click Copy URL below).",
                         "2. Enable 'Developer mode' toggle at the top-right corner.",
                         "3. Click 'Load unpacked' at the top-left corner.",
-                        "4. Select the unpacked extension\\ folder shown above.",
+                        if cfg!(windows) {
+                            "4. Select the unpacked extension\\ folder shown above."
+                        } else {
+                            "4. Select the unpacked extension/ folder shown above."
+                        },
                         "5. Native Messaging connects automatically once registered.",
                     ] {
                         ui.label(
@@ -1439,11 +1451,14 @@ impl HyperFetchApp {
                                     .to_string(),
                             ));
                         }
-                        if ui.button("Open extension\\ Folder").clicked() {
+                        let open_ext_label = if cfg!(windows) {
+                            "Open extension\\ Folder"
+                        } else {
+                            "Open extension/ Folder"
+                        };
+                        if ui.button(open_ext_label).clicked() {
                             let target = if ext_dir.is_dir() { &ext_dir } else { &base_dir };
-                            let _ = std::process::Command::new("explorer.exe")
-                                .arg(target)
-                                .spawn();
+                            crate::app::manager::open_in_file_manager(target);
                         }
                         if ui.button("Copy Folder Path").clicked() {
                             ui.ctx().copy_text(ext_dir.display().to_string());
@@ -1458,10 +1473,14 @@ impl HyperFetchApp {
                                 Ok(_) => {
                                     self.extension_status = Some((
                                         true,
-                                        format!(
-                                            "Registered HKCU native messaging host for {}",
-                                            base_dir.display()
-                                        ),
+                                        if cfg!(windows) {
+                                            format!(
+                                                "Registered HKCU native messaging host for {}",
+                                                base_dir.display()
+                                            )
+                                        } else {
+                                            "Registered browser native messaging host manifests in ~/.config".to_string()
+                                        },
                                     ));
                                 }
                                 Err(err) => {
@@ -2119,10 +2138,22 @@ fn resolve_extension_dirs() -> (std::path::PathBuf, std::path::PathBuf, bool) {
     if !candidates.contains(&app_dir) {
         candidates.push(app_dir.clone());
     }
-    if let Some(la) = std::env::var_os("LOCALAPPDATA") {
-        let std_dir = std::path::PathBuf::from(la).join("HyperFetch");
-        if !candidates.contains(&std_dir) {
-            candidates.push(std_dir);
+    if cfg!(windows) {
+        if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+            let std_dir = std::path::PathBuf::from(la).join("HyperFetch");
+            if !candidates.contains(&std_dir) {
+                candidates.push(std_dir);
+            }
+        }
+    } else {
+        for sys in [
+            "/usr/share/hyperfetch",
+            "/usr/local/share/hyperfetch",
+        ] {
+            let sys_dir = std::path::PathBuf::from(sys);
+            if !candidates.contains(&sys_dir) {
+                candidates.push(sys_dir);
+            }
         }
     }
 
