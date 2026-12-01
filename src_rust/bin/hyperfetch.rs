@@ -96,6 +96,16 @@ fn set_app_user_model_id() {
     }
 }
 
+/// Wayland `winit::Window::set_visible(false)` adalah no-op, jadi menyembunyikan jendela
+/// lewat `ViewportCommand::Visible(false)` membuat jendela tetap terbuka dengan kanvas kosong.
+fn display_supports_window_hide(cc: &eframe::CreationContext<'_>) -> bool {
+    use eframe::wgpu::rwh::{HasDisplayHandle, RawDisplayHandle};
+    match cc.display_handle().map(|h| h.as_raw()) {
+        Ok(RawDisplayHandle::Wayland(_)) => false,
+        _ => true,
+    }
+}
+
 /// Wrapper `eframe::App`: memompa tray + logika latar belakang baik saat window terlihat
 /// maupun saat tersembunyi (`--tray` atau setelah tombol X close-to-tray), dan menerjemahkan
 /// permintaan restore menjadi `ViewportCommand` (`RestoreFromTray`, C# `:611-619`).
@@ -110,6 +120,8 @@ struct GuiRunner {
     /// Counter frame awal untuk memaksa `Visible(false)` ulang setelah `eframe`
     /// memanggil `window.set_visible(true)` pada `post_rendering` frame pertama (`--tray`).
     hide_enforce_frames: u8,
+    /// `false` pada backend Wayland yang tidak mendukung `set_visible(false)`.
+    supports_window_hide: bool,
     /// Listener thread wake single-instance (Windows event / Unix socket).
     #[cfg(any(windows, unix))]
     wake_listener: Option<WakeListener>,
@@ -130,14 +142,18 @@ impl GuiRunner {
 
 impl eframe::App for GuiRunner {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Tombol X / Alt+F4 menyembunyikan window ke tray hanya bila tray aktif;
-        // bila tidak ada tray, keluar bersih agar window tidak terjebak tersembunyi.
+        let can_hide_to_tray = self.app.has_tray() && self.supports_window_hide;
+
+        // Tombol X / Alt+F4 menyembunyikan window ke tray hanya bila tray aktif & backend
+        // mendukung `set_visible(false)` (Windows/X11). Di Wayland atau tanpa tray, tutup bersih
+        // agar window tidak pernah terjebak blank/tak bisa ditutup.
         if ctx.input(|i| i.viewport().close_requested()) && !self.app.shell().exit_requested {
-            if self.app.has_tray() && self.app.hide_to_tray() {
+            if can_hide_to_tray && self.app.hide_to_tray() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
                 self.app.handle_tray_event(TrayCommand::Exit);
+                self.shutdown_background();
             }
         }
         if self.wake_requested.swap(false, Ordering::AcqRel) {
@@ -153,10 +169,12 @@ impl eframe::App for GuiRunner {
         if self.app.take_restore_request() {
             self.hide_enforce_frames = 0;
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            if self.supports_window_hide {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
-        } else if !self.app.shell().ui.dashboard_visible() {
+        } else if self.supports_window_hide && !self.app.shell().ui.dashboard_visible() {
             if self.hide_enforce_frames > 0
                 || ctx.input(|i| i.viewport().visible()) == Some(true)
             {
@@ -176,13 +194,14 @@ impl eframe::App for GuiRunner {
 
         if self.app.shell().exit_requested {
             self.shutdown_background();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ctx.request_repaint();
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let guard = self.runtime.enter();
-        if self.app.shell().ui.dashboard_visible() {
+        if !self.supports_window_hide || self.app.shell().ui.dashboard_visible() {
             self.app.draw_visible(ui);
         } else {
             self.app.draw_popups_only(ui);
@@ -246,12 +265,12 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
         }
     };
 
-    let app = HyperFetchApp::new(manager.clone(), cfg.clone(), hidden, tray_rx);
+    let mut app = HyperFetchApp::new(manager.clone(), cfg.clone(), hidden, tray_rx);
     if let Some(url) = startup_url.as_deref() {
         let _guard = runtime.enter();
         let _ = manager.add_url(url, None);
     }
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Hyperfetch")
             .with_icon(Arc::new(egui::IconData {
@@ -266,12 +285,35 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
         ..Default::default()
     };
 
+    #[cfg(target_os = "linux")]
+    {
+        // Pilih X11/XWayland saat `DISPLAY` tersedia agar `set_visible(false)` (close-to-tray
+        // dan `--tray`) berfungsi penuh di latar belakang tanpa jendela blank. Set
+        // `HYPERFETCH_WAYLAND=1` bila ingin memaksa Wayland murni.
+        let prefer_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            && std::env::var("HYPERFETCH_WAYLAND").as_deref() != Ok("1");
+        if prefer_x11 {
+            options.event_loop_builder = Some(Box::new(|builder| {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                builder.with_x11();
+            }));
+        }
+    }
+
     eframe::run_native(
         "Hyperfetch",
         options,
         Box::new(move |cc| {
             platform::attach_wgpu_diagnostics(cc.wgpu_render_state.as_ref());
             set_tray_wakeup(cc.egui_ctx.clone());
+            let supports_window_hide = display_supports_window_hide(cc);
+            if !supports_window_hide && hidden {
+                // Wayland tidak mendukung `set_visible(false)`: minimalkan window dan pastikan UI
+                // tetap tergambar saat dipulihkan.
+                app.handle_tray_event(TrayCommand::OpenDashboard);
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             let wake_requested = Arc::new(AtomicBool::new(false));
             #[cfg(any(windows, unix))]
             let wake_listener =
@@ -281,7 +323,8 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
                 runtime,
                 api: Some(api),
                 wake_requested,
-                hide_enforce_frames: if hidden { 3 } else { 0 },
+                hide_enforce_frames: if hidden && supports_window_hide { 3 } else { 0 },
+                supports_window_hide,
                 #[cfg(any(windows, unix))]
                 wake_listener,
             }))

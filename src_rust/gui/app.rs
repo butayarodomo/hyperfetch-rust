@@ -744,77 +744,73 @@ impl HyperFetchApp {
                         ui.add_space(6.0);
                         let speed_label =
                             format_speed_button_label(self.shell.speed_limit_kbps as i32);
-                        egui::Frame::new()
-                            .fill(p.bg_surface)
-                            .stroke(egui::Stroke::new(1.0, p.border_subtle))
-                            .corner_radius(15.0)
-                            .inner_margin(egui::Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                ui.menu_button(
-                                    egui::RichText::new(speed_label)
-                                        .size(11.5)
-                                        .color(p.text_secondary),
-                                    |ui| {
-                                        for cap in SPEED_PRESETS_KBPS {
-                                            let label = if cap == 0 {
-                                                "Unlimited".to_string()
-                                            } else {
-                                                format_speed_limit_short(cap as i32)
-                                            };
-                                            if ui
-                                                .selectable_label(
-                                                    self.shell.speed_limit_kbps == cap,
-                                                    label,
-                                                )
-                                                .clicked()
-                                            {
-                                                self.handle_tray_event(
-                                                    TrayCommand::SetSpeedLimit(cap),
-                                                );
-                                                self.persist_config();
-                                                ui.close();
-                                            }
-                                        }
-                                        ui.separator();
-                                        let is_custom = self.shell.speed_limit_kbps > 0
-                                            && !SPEED_PRESETS_KBPS
-                                                .contains(&self.shell.speed_limit_kbps);
-                                        let custom_label = if is_custom {
-                                            format!(
-                                                "Custom ({})...",
-                                                format_speed_limit_short(
-                                                    self.shell.speed_limit_kbps as i32
-                                                )
-                                            )
+                        let speed_resp = header_speed_pill_button(
+                            ui,
+                            p,
+                            &speed_label,
+                            self.shell.speed_limit_kbps > 0,
+                        );
+                        egui::Popup::menu(&speed_resp)
+                            .gap(4.0)
+                            .show(|ui| {
+                                for cap in SPEED_PRESETS_KBPS {
+                                    let label = if cap == 0 {
+                                        "Unlimited".to_string()
+                                    } else {
+                                        format_speed_limit_short(cap as i32)
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            self.shell.speed_limit_kbps == cap,
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.handle_tray_event(
+                                            TrayCommand::SetSpeedLimit(cap),
+                                        );
+                                        self.persist_config();
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                let is_custom = self.shell.speed_limit_kbps > 0
+                                    && !SPEED_PRESETS_KBPS
+                                        .contains(&self.shell.speed_limit_kbps);
+                                let custom_label = if is_custom {
+                                    format!(
+                                        "Custom ({})...",
+                                        format_speed_limit_short(
+                                            self.shell.speed_limit_kbps as i32
+                                        )
+                                    )
+                                } else {
+                                    "Custom...".to_string()
+                                };
+                                if ui.selectable_label(is_custom, custom_label).clicked() {
+                                    if self.shell.speed_limit_kbps >= 1024
+                                        && self.shell.speed_limit_kbps % 1024 == 0
+                                    {
+                                        self.custom_speed_mbps = true;
+                                        self.custom_speed_input =
+                                            (self.shell.speed_limit_kbps / 1024)
+                                                .to_string();
+                                    } else {
+                                        self.custom_speed_mbps = false;
+                                        self.custom_speed_input = if self
+                                            .shell
+                                            .speed_limit_kbps
+                                            == 0
+                                        {
+                                            String::new()
                                         } else {
-                                            "Custom...".to_string()
+                                            self.shell.speed_limit_kbps.to_string()
                                         };
-                                        if ui.selectable_label(is_custom, custom_label).clicked() {
-                                            if self.shell.speed_limit_kbps >= 1024
-                                                && self.shell.speed_limit_kbps % 1024 == 0
-                                            {
-                                                self.custom_speed_mbps = true;
-                                                self.custom_speed_input =
-                                                    (self.shell.speed_limit_kbps / 1024)
-                                                        .to_string();
-                                            } else {
-                                                self.custom_speed_mbps = false;
-                                                self.custom_speed_input = if self
-                                                    .shell
-                                                    .speed_limit_kbps
-                                                    == 0
-                                                {
-                                                    String::new()
-                                                } else {
-                                                    self.shell.speed_limit_kbps.to_string()
-                                                };
-                                            }
-                                            self.custom_speed_error = None;
-                                            self.shell.custom_speed_dialog = true;
-                                            ui.close();
-                                        }
-                                    },
-                                );
+                                    }
+                                    self.custom_speed_error = None;
+                                    self.shell.custom_speed_dialog = true;
+                                    ui.close();
+                                }
                             });
 
                         ui.add_space(8.0);
@@ -2096,6 +2092,85 @@ fn header_pill_button(
         label,
         egui::FontId::proportional(11.5),
         if hovered { p.text_primary } else { p.text_secondary },
+    );
+    resp
+}
+
+/// Pil dropdown Speed Limit di kanan bilah header (tinggi 28px seragam dengan Search & Theme).
+fn header_speed_pill_button(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    label: &str,
+    active_limit: bool,
+) -> egui::Response {
+    let font_id = egui::FontId::proportional(11.5);
+    let temp_color = if active_limit {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, temp_color));
+    let w = (11.0 + 13.0 + 6.0 + galley.size().x + 6.0 + 9.0 + 11.0).ceil();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+
+    painter.rect_filled(
+        rect,
+        14.0,
+        if hovered { p.hover_wash } else { p.bg_surface },
+    );
+    painter.rect_stroke(
+        rect,
+        14.0,
+        egui::Stroke::new(
+            1.0,
+            if hovered {
+                p.border_strong
+            } else if active_limit {
+                p.accent_primary
+            } else {
+                p.border_subtle
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.min.x + 11.0 + 6.5, rect.center().y),
+        egui::vec2(13.0, 13.0),
+    );
+    icons::draw_icon(
+        painter,
+        icon_rect,
+        "speed",
+        if hovered || active_limit {
+            p.accent_on_surface
+        } else {
+            p.text_secondary
+        },
+    );
+
+    let text_pos = egui::pos2(
+        rect.min.x + 11.0 + 13.0 + 6.0,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    let final_color = if hovered || active_limit {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    painter.galley(text_pos, galley, final_color);
+
+    let chev_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.max.x - 11.0 - 4.5, rect.center().y + 0.5),
+        egui::vec2(9.0, 9.0),
+    );
+    icons::draw_icon(
+        painter,
+        chev_rect,
+        "chevron_down",
+        if hovered { p.text_primary } else { p.text_muted },
     );
     resp
 }

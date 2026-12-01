@@ -56,6 +56,9 @@ install -d -m 0755 \
     "$STAGING/usr/share/icons/hicolor" \
     "$STAGING/usr/share/pixmaps" \
     "$STAGING/usr/share/doc/hyperfetch" \
+    "$STAGING/usr/lib/systemd/user" \
+    "$STAGING/etc/xdg/autostart" \
+    "$STAGING/etc/systemd/user/default.target.wants" \
     "$STAGING/etc/opt/chrome/native-messaging-hosts" \
     "$STAGING/etc/chromium/native-messaging-hosts" \
     "$STAGING/etc/opt/edge/native-messaging-hosts" \
@@ -108,6 +111,9 @@ PY
 chmod 0644 "$STAGING/usr/share/hyperfetch/HyperFetchExt.zip"
 
 install -m 0644 "$REPO/packaging/debian/hyperfetch.desktop" "$STAGING/usr/share/applications/hyperfetch.desktop"
+install -m 0644 "$REPO/packaging/debian/hyperfetch-autostart.desktop" "$STAGING/etc/xdg/autostart/hyperfetch.desktop"
+install -m 0644 "$REPO/packaging/debian/hyperfetch.service" "$STAGING/usr/lib/systemd/user/hyperfetch.service"
+ln -s /usr/lib/systemd/user/hyperfetch.service "$STAGING/etc/systemd/user/default.target.wants/hyperfetch.service"
 install -m 0644 "$REPO/packaging/debian/copyright" "$STAGING/usr/share/doc/hyperfetch/copyright"
 install -m 0644 "$REPO/README.md" "$STAGING/usr/share/doc/hyperfetch/README.md"
 

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Hyperfetch
+Comment=Hyperfetch Multi-Segment Download Accelerator (Background Tray)
+Exec=/usr/bin/hyperfetch --tray
+Icon=hyperfetch
+Terminal=false
+Categories=Network;FileTransfer;
+X-GNOME-Autostart-enabled=true

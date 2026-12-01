@@ -92,6 +92,8 @@ sudo dpkg -i dist-linux/hyperfetch_1.3.0_amd64.deb
 
 User configuration and download history on Linux are stored in `~/.config/hyperfetch/` (override with `HYPERFETCH_DATA_DIR`).
 
+When `DISPLAY` is available (X11 or XWayland), Hyperfetch prefers the X11 backend so close-to-tray (`--tray` and hiding the window on close) works in the background without blanking; set `HYPERFETCH_WAYLAND=1` to force pure Wayland. The `.deb` package also registers background autostart (`--tray`) via `/etc/xdg/autostart/hyperfetch.desktop` and `/usr/lib/systemd/user/hyperfetch.service`.
+
 ---
 
 ## CLI Usage
