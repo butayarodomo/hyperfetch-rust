@@ -40,6 +40,8 @@ pub const SEGMENTS_EMPTY_TEXT: &str = "Preparing connections...";
 pub fn window_title(popup: &PopupState, item: &DownloadItem) -> String {
     if popup.completed_view {
         format!("Download Completed - {}", item.file_name)
+    } else if item.status == status::VERIFYING {
+        format!("Verifying - {}", item.file_name)
     } else {
         format!("{:.1}% - {}", item.progress_percent(), item.file_name)
     }
@@ -47,7 +49,7 @@ pub fn window_title(popup: &PopupState, item: &DownloadItem) -> String {
 
 /// Daftar label tombol sesuai view. Progress (`:230-276`):
 /// `["Part Info","Open file","Open folder","Pause","Close"]` — label pause menjadi
-/// `"Resume"` bila status bukan `Downloading`/`Connecting` (`:781-784`). Completed
+/// `"Resume"` bila status bukan `Downloading`/`Connecting`/`Verifying` (`:781-784`). Completed
 /// (`:408-455`): `["Open file","Open folder","Close","Details >>"]`.
 ///
 /// Catatan kontrak: brief menulis tanda tangan `buttons(&PopupState)`, tetapi label
@@ -57,7 +59,9 @@ pub fn buttons(popup: &PopupState, item: &DownloadItem) -> Vec<&'static str> {
     if popup.completed_view {
         return vec!["Open file", "Open folder", "Close", "Details >>"];
     }
-    let running = item.status == status::DOWNLOADING || item.status == status::CONNECTING;
+    let running = item.status == status::DOWNLOADING
+        || item.status == status::CONNECTING
+        || item.status == status::VERIFYING;
     vec![
         "Part Info",
         "Open file",
@@ -67,9 +71,9 @@ pub fn buttons(popup: &PopupState, item: &DownloadItem) -> Vec<&'static str> {
     ]
 }
 
-/// Tombol pause/resume aktif selama status bukan `Completed` (`:779-780`).
+/// Tombol pause/resume aktif selama status bukan `Completed` atau `Verifying` (`:779-780`).
 pub fn pause_button_enabled(item: &DownloadItem) -> bool {
-    item.status != status::COMPLETED
+    item.status != status::COMPLETED && item.status != status::VERIFYING
 }
 
 /// Tombol `Open file` aktif hanya bila `Completed` DAN berkas ada di `save_path` (`:786`).
@@ -243,9 +247,9 @@ fn header_tab_pill(
     active: bool,
 ) -> bool {
     let (bg, fg, border) = if active {
-        (p.accent_soft, p.accent_on_surface, p.accent_primary)
+        (p.bg_surface, p.text_primary, p.border_subtle)
     } else {
-        (p.bg_surface, p.text_secondary, p.border_subtle)
+        (egui::Color32::TRANSPARENT, p.text_muted, egui::Color32::TRANSPARENT)
     };
     let resp = egui::Frame::new()
         .fill(bg)
@@ -258,7 +262,11 @@ fn header_tab_pill(
                 let (icon_rect, _) =
                     ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
                 icons::draw_icon(ui.painter(), icon_rect, icon_name, fg);
-                ui.label(egui::RichText::new(label).size(11.5).color(fg).strong());
+                let mut rt = egui::RichText::new(label).size(11.5).color(fg);
+                if active {
+                    rt = rt.strong();
+                }
+                ui.label(rt);
             });
         })
         .response;
@@ -278,6 +286,8 @@ fn draw_progress_body(
 ) -> TaskWindowAction {
     let p = theme::palette();
     let pct = item.progress_percent().clamp(0.0, 100.0);
+    let time_secs = ui.input(|i| i.time);
+    let verifying = item.status == status::VERIFYING;
     let active_parts = item
         .segments
         .iter()
@@ -315,6 +325,8 @@ fn draw_progress_body(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let pct_col = if item.status == status::ERROR {
                                 p.accent_danger
+                            } else if verifying {
+                                p.accent_purple
                             } else if item.status == status::PAUSED {
                                 p.accent_paused
                             } else if item.status == status::COMPLETED {
@@ -324,32 +336,33 @@ fn draw_progress_body(
                             };
                             ui.label(
                                 egui::RichText::new(format!("{:.1}%", pct))
-                                    .size(15.0)
+                                    .size(14.5)
+                                    .monospace()
                                     .color(pct_col)
                                     .strong(),
                             );
-                            widgets::badge_pill(
-                                ui,
-                                &format!("{active_parts}/{total_parts} parts"),
-                                p.text_secondary,
-                                p.bg_surface,
-                                p.border_subtle,
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(format!("{active_parts}/{total_parts} parts"))
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(p.text_muted),
                             );
                         });
                     });
                 });
 
             egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(12, 10))
+                .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    let key_w = 78.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let key_w = 72.0;
                     let meta_row = |ui: &mut egui::Ui,
                                     label: &str,
                                     add_val: &mut dyn FnMut(&mut egui::Ui)| {
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
-                                egui::vec2(key_w, 20.0),
+                                egui::vec2(key_w, 18.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     ui.label(
@@ -364,7 +377,7 @@ fn draw_progress_body(
                     };
 
                     // Name
-                    meta_row(ui, "Name", &mut |ui| {
+                    meta_row(ui, "Name:", &mut |ui| {
                         let (cat_icon, cat_tint) =
                             icons::category_icon_and_tint(&item.category, p);
                         let (irec, _) = ui.allocate_exact_size(
@@ -375,7 +388,7 @@ fn draw_progress_body(
                         let name_resp = ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&item.file_name)
-                                    .size(13.0)
+                                    .size(12.5)
                                     .color(p.text_primary)
                                     .strong(),
                             )
@@ -385,7 +398,7 @@ fn draw_progress_body(
                     });
 
                     // URL
-                    meta_row(ui, "URL", &mut |ui| {
+                    meta_row(ui, "URL:", &mut |ui| {
                         let url_resp = ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&item.url)
@@ -398,8 +411,19 @@ fn draw_progress_body(
                     });
 
                     // Status + Resume support
-                    meta_row(ui, "Status", &mut |ui| {
-                        widgets::status_dot(ui, p, &item.status);
+                    meta_row(ui, "Status:", &mut |ui| {
+                        if verifying {
+                            widgets::status_dot(
+                                ui,
+                                p,
+                                &format!(
+                                    "Verifying file integrity{}",
+                                    widgets::verifying_dots(time_secs)
+                                ),
+                            );
+                        } else {
+                            widgets::status_dot(ui, p, &item.status);
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (r_txt, r_fg, r_bg) = if item.supports_range {
                                 (
@@ -419,7 +443,7 @@ fn draw_progress_body(
                     });
 
                     // Server Location + Latency
-                    meta_row(ui, "Server", &mut |ui| {
+                    meta_row(ui, "Server:", &mut |ui| {
                         let (grect, _) = ui.allocate_exact_size(
                             egui::vec2(12.0, 12.0),
                             egui::Sense::hover(),
@@ -452,7 +476,7 @@ fn draw_progress_body(
                         });
                     });
 
-                    // Progress stats (Size / Downloaded / Speed / ETA)
+                    // Transfer + Speed/ETA rows (paritas DownloadProgressForm.cs 6 baris rata)
                     let rem = (item.total_bytes - item.downloaded_bytes).max(0);
                     let eta = if item.status == status::COMPLETED {
                         "0 sec".to_string()
@@ -464,7 +488,7 @@ fn draw_progress_body(
                     } else {
                         "Unknown".to_string()
                     };
-                    meta_row(ui, "Transfer", &mut |ui| {
+                    meta_row(ui, "Transfer:", &mut |ui| {
                         ui.label(
                             egui::RichText::new(format!(
                                 "{} / {}",
@@ -472,23 +496,39 @@ fn draw_progress_body(
                                 total_str
                             ))
                             .size(12.0)
-                            .color(p.text_primary)
-                            .strong(),
+                            .color(p.text_primary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                egui::RichText::new(eta.clone())
+                                egui::RichText::new(format!("Size: {total_str}"))
                                     .size(11.5)
                                     .color(p.text_secondary),
                             );
-                            ui.label(egui::RichText::new("•").size(11.5).color(p.text_muted));
+                        });
+                    });
+                    meta_row(ui, "Speed:", &mut |ui| {
+                        if verifying {
+                            ui.label(
+                                egui::RichText::new("Checking integrity...")
+                                    .size(12.0)
+                                    .color(p.accent_purple)
+                                    .strong(),
+                            );
+                        } else {
                             ui.label(
                                 egui::RichText::new(format_speed(item.speed_bps))
                                     .size(12.0)
                                     .color(p.accent_cyan)
                                     .strong(),
                             );
-                        });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("ETA: {eta}"))
+                                        .size(11.5)
+                                        .color(p.text_secondary),
+                                );
+                            });
+                        }
                     });
 
                     if let Some(err) = item
@@ -515,6 +555,29 @@ fn draw_progress_body(
                                         .color(p.accent_danger),
                                 );
                             });
+                    } else if verifying {
+                        ui.add_space(6.0);
+                        let msg = if item
+                            .expected_hash
+                            .as_deref()
+                            .is_some_and(|h| !h.trim().is_empty())
+                        {
+                            "Download reached 100%. Flushing to disk and verifying checksum..."
+                        } else {
+                            "Download reached 100%. Flushing to disk and verifying file integrity (SHA-256)..."
+                        };
+                        egui::Frame::new()
+                            .fill(p.accent_soft)
+                            .stroke(egui::Stroke::new(1.0, p.accent_purple))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(msg)
+                                        .size(11.5)
+                                        .color(p.accent_on_surface),
+                                );
+                            });
                     } else if let Some(reason) = item
                         .restart_reason
                         .as_deref()
@@ -528,11 +591,17 @@ fn draw_progress_body(
                                 .color(p.accent_warn),
                         );
                     }
-
-                    ui.add_space(8.0);
-                    widgets::meter_rule(ui, p, (pct / 100.0) as f32);
                 });
         });
+
+    // 2. Bilah progress pill penuh di luar kartu (paritas DownloadProgressForm.cs:316-326).
+    ui.add_space(8.0);
+    if verifying {
+        widgets::verifying_meter_rule(ui, p, time_secs);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+    } else {
+        widgets::meter_rule(ui, p, (pct / 100.0) as f32);
+    }
 
     ui.add_space(8.0);
     let action = draw_action_buttons(ui, state, item, Some(popup), labels);
@@ -572,13 +641,9 @@ fn draw_completed_body(
                         .strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    widgets::badge_pill(
-                        ui,
-                        &completed_category(item),
-                        p.accent_on_surface,
-                        p.accent_soft,
-                        p.border_subtle,
-                    );
+                    let cat = completed_category(item);
+                    let (_, cat_col) = icons::category_icon_and_tint(&cat, p);
+                    widgets::badge_pill(ui, &cat, cat_col, p.bg_elevated, cat_col);
                 });
             });
 
@@ -594,29 +659,35 @@ fn draw_completed_body(
             );
             ui.add_space(6.0);
 
-            // Inset card 2-pasangan metrik agar pas nyaman di 600x280.
+            // Inset card 2-pasangan metrik + baris penuh Server & Saved to (paritas DownloadProgressForm.cs).
             egui::Frame::new()
                 .fill(p.bg_canvas)
                 .stroke(egui::Stroke::new(1.0, p.border_subtle))
                 .corner_radius(8.0)
-                .inner_margin(egui::Margin::symmetric(10, 8))
+                .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     let path = if item.save_path.is_empty() {
                         "-"
                     } else {
                         item.save_path.as_str()
                     };
                     let loc = server_location_label(item);
-                    let kv_row = |ui: &mut egui::Ui, k: &str, v: &str, vc: egui::Color32, bold: bool| {
+                    let kv_row = |ui: &mut egui::Ui,
+                                  key_w: f32,
+                                  k: &str,
+                                  v: &str,
+                                  vc: egui::Color32,
+                                  bold: bool| {
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
-                                egui::vec2(92.0, 17.0),
+                                egui::vec2(key_w, 16.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.label(egui::RichText::new(k).size(11.5).color(p.text_muted));
+                                    ui.label(egui::RichText::new(k).size(11.0).color(p.text_muted));
                                 },
                             );
-                            let mut rich = egui::RichText::new(v).size(11.5).color(vc);
+                            let mut rich = egui::RichText::new(v).size(11.0).color(vc);
                             if bold {
                                 rich = rich.strong();
                             }
@@ -624,16 +695,16 @@ fn draw_completed_body(
                         });
                     };
                     ui.columns(2, |cols| {
-                        cols[0].spacing_mut().item_spacing.y = 4.0;
-                        cols[1].spacing_mut().item_spacing.y = 4.0;
-                        kv_row(&mut cols[0], "File size:", &completed_size(item), p.text_primary, true);
-                        kv_row(&mut cols[0], "Average speed:", &completed_speed_label(item), p.accent_cyan, true);
-                        kv_row(&mut cols[0], "Server:", &loc, p.text_secondary, false);
+                        cols[0].spacing_mut().item_spacing.y = 3.0;
+                        cols[1].spacing_mut().item_spacing.y = 3.0;
+                        kv_row(&mut cols[0], 78.0, "File size", &completed_size(item), p.text_primary, true);
+                        kv_row(&mut cols[0], 78.0, "Avg speed", &completed_speed_label(item), p.accent_cyan, true);
 
-                        kv_row(&mut cols[1], "Transfer time:", &completed_duration_label(item), p.text_primary, false);
-                        kv_row(&mut cols[1], "Latency:", &latency_label(item), latency_color(p, item.latency_ms), false);
-                        kv_row(&mut cols[1], "Saved to:", path, p.text_secondary, false);
+                        kv_row(&mut cols[1], 88.0, "Transfer time", &completed_duration_label(item), p.text_primary, false);
+                        kv_row(&mut cols[1], 88.0, "Latency", &latency_label(item), latency_color(p, item.latency_ms), true);
                     });
+                    kv_row(ui, 78.0, "Server", &loc, p.text_secondary, false);
+                    kv_row(ui, 78.0, "Saved to", path, p.text_secondary, false);
                 });
 
             if !open_file_enabled(item) {
@@ -657,6 +728,145 @@ fn draw_completed_body(
 }
 
 /// Baris tombol aksi pil dengan ikon vektor; aksi buka diteruskan ke `UiState::open_action`.
+fn render_action_button(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    state: &mut UiState,
+    item: &DownloadItem,
+    label: &str,
+    part_expanded: bool,
+    is_completed: bool,
+    out: &mut TaskWindowAction,
+) {
+    match label {
+        "Part Info" => {
+            let icon = if part_expanded {
+                "chevron_up"
+            } else {
+                "chevron_down"
+            };
+            if widgets::action_pill_button(
+                ui,
+                p,
+                Some(icon),
+                label,
+                widgets::ButtonKind::Ghost,
+                true,
+                egui::vec2(96.0, 32.0),
+            )
+            .clicked()
+            {
+                let st = state.popup_for(item);
+                st.part_info_expanded = !st.part_info_expanded;
+            }
+        }
+        "Open file" => {
+            let enabled = open_file_enabled(item);
+            let kind = if is_completed {
+                widgets::ButtonKind::Primary
+            } else {
+                widgets::ButtonKind::Ghost
+            };
+            if widgets::action_pill_button(
+                ui,
+                p,
+                Some("general"),
+                label,
+                kind,
+                enabled,
+                egui::vec2(96.0, 32.0),
+            )
+            .clicked()
+            {
+                let _ = state.open_action(&item.id, OpenKind::File);
+                *out = TaskWindowAction::OpenFile;
+            }
+        }
+        "Open folder" => {
+            if widgets::action_pill_button(
+                ui,
+                p,
+                Some("folder"),
+                label,
+                widgets::ButtonKind::Ghost,
+                true,
+                egui::vec2(106.0, 32.0),
+            )
+            .clicked()
+            {
+                let _ = state.open_action(&item.id, OpenKind::Folder);
+                *out = TaskWindowAction::OpenFolder;
+            }
+        }
+        "Pause" | "Resume" => {
+            let enabled = pause_button_enabled(item);
+            let (icon, kind) = if label == "Resume" {
+                ("play", widgets::ButtonKind::Primary)
+            } else {
+                ("pause", widgets::ButtonKind::Ghost)
+            };
+            if widgets::action_pill_button(
+                ui,
+                p,
+                Some(icon),
+                label,
+                kind,
+                enabled,
+                egui::vec2(94.0, 32.0),
+            )
+            .clicked()
+            {
+                *out = TaskWindowAction::TogglePauseResume;
+            }
+        }
+        "Details >>" => {
+            if widgets::action_pill_button(
+                ui,
+                p,
+                Some("info"),
+                label,
+                widgets::ButtonKind::Ghost,
+                true,
+                egui::vec2(96.0, 32.0),
+            )
+            .clicked()
+            {
+                let popup = state.popup_for(item);
+                popup.manual_details = true;
+                popup.completed_view = false;
+            }
+        }
+        "Close" => {
+            if widgets::action_pill_button(
+                ui,
+                p,
+                None,
+                label,
+                widgets::ButtonKind::Ghost,
+                true,
+                egui::vec2(78.0, 32.0),
+            )
+            .clicked()
+            {
+                state.popup_for(item).visible = false;
+                *out = TaskWindowAction::Close;
+            }
+        }
+        _ => {
+            let _ = widgets::action_pill_button(
+                ui,
+                p,
+                None,
+                label,
+                widgets::ButtonKind::Ghost,
+                true,
+                egui::vec2(82.0, 32.0),
+            )
+            .clicked();
+        }
+    }
+}
+
 fn draw_action_buttons(
     ui: &mut egui::Ui,
     state: &mut UiState,
@@ -667,138 +877,39 @@ fn draw_action_buttons(
     let p = theme::palette();
     let mut out = TaskWindowAction::None;
     let is_completed = popup.is_none();
+    let part_expanded = popup.map(|s| s.part_info_expanded).unwrap_or(false);
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let part_expanded = popup.map(|s| s.part_info_expanded).unwrap_or(false);
-
-        for label in labels {
-            match *label {
-                "Part Info" => {
-                    let icon = if part_expanded {
-                        "chevron_up"
-                    } else {
-                        "chevron_down"
-                    };
-                    if widgets::action_pill_button(
-                        ui,
-                        p,
-                        Some(icon),
-                        *label,
-                        widgets::ButtonKind::Ghost,
-                        true,
-                        egui::vec2(96.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        let st = state.popup_for(item);
-                        st.part_info_expanded = !st.part_info_expanded;
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if is_completed {
+            // Completed view: Open file | Open folder | Close di kiri, Details >> di ujung kanan.
+            let left_labels: Vec<&&str> = labels.iter().filter(|l| **l != "Details >>").collect();
+            let right_labels: Vec<&&str> = labels.iter().filter(|l| **l == "Details >>").collect();
+            for label in left_labels {
+                render_action_button(ui, p, state, item, label, part_expanded, true, &mut out);
+            }
+            if !right_labels.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for label in right_labels.into_iter().rev() {
+                        render_action_button(ui, p, state, item, label, part_expanded, true, &mut out);
                     }
-                }
-                "Open file" => {
-                    let enabled = open_file_enabled(item);
-                    let kind = if is_completed {
-                        widgets::ButtonKind::Primary
-                    } else {
-                        widgets::ButtonKind::Ghost
-                    };
-                    if widgets::action_pill_button(
-                        ui,
-                        p,
-                        Some("general"),
-                        *label,
-                        kind,
-                        enabled,
-                        egui::vec2(96.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        let _ = state.open_action(&item.id, OpenKind::File);
-                        out = TaskWindowAction::OpenFile;
+                });
+            }
+        } else {
+            // Progress view: Part Info di kiri; Open file | Open folder | Pause | Close rata kanan.
+            let left_labels: Vec<&&str> = labels.iter().filter(|l| **l == "Part Info").collect();
+            let right_labels: Vec<&&str> = labels.iter().filter(|l| **l != "Part Info").collect();
+            for label in left_labels {
+                render_action_button(ui, p, state, item, label, part_expanded, false, &mut out);
+            }
+            if !right_labels.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for label in right_labels.into_iter().rev() {
+                        render_action_button(ui, p, state, item, label, part_expanded, false, &mut out);
                     }
-                }
-                "Open folder" => {
-                    if widgets::action_pill_button(
-                        ui,
-                        p,
-                        Some("folder"),
-                        *label,
-                        widgets::ButtonKind::Ghost,
-                        true,
-                        egui::vec2(106.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        let _ = state.open_action(&item.id, OpenKind::Folder);
-                        out = TaskWindowAction::OpenFolder;
-                    }
-                }
-                "Pause" | "Resume" => {
-                    let enabled = pause_button_enabled(item);
-                    let (icon, kind) = if *label == "Resume" {
-                        ("play", widgets::ButtonKind::Primary)
-                    } else {
-                        ("pause", widgets::ButtonKind::Ghost)
-                    };
-                    if widgets::action_pill_button(
-                        ui,
-                        p,
-                        Some(icon),
-                        *label,
-                        kind,
-                        enabled,
-                        egui::vec2(94.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        out = TaskWindowAction::TogglePauseResume;
-                    }
-                }
-                "Details >>" => {
-                    if widgets::action_pill_button(
-                        ui,
-                        p,
-                        Some("info"),
-                        *label,
-                        widgets::ButtonKind::Ghost,
-                        true,
-                        egui::vec2(96.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        let popup = state.popup_for(item);
-                        popup.manual_details = true;
-                        popup.completed_view = false;
-                    }
-                }
-                "Close" => {
-                    if widgets::action_pill_button(
-                        ui,
-                        p,
-                        None,
-                        *label,
-                        widgets::ButtonKind::Ghost,
-                        true,
-                        egui::vec2(78.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        state.popup_for(item).visible = false;
-                        out = TaskWindowAction::Close;
-                    }
-                }
-                _ => {
-                    let _ = widgets::action_pill_button(
-                        ui,
-                        p,
-                        None,
-                        *label,
-                        widgets::ButtonKind::Ghost,
-                        true,
-                        egui::vec2(82.0, 32.0),
-                    )
-                    .clicked();
-                }
+                });
             }
         }
     });
@@ -838,7 +949,7 @@ fn draw_segment_table(ui: &mut egui::Ui, item: &DownloadItem) {
             egui::vec2(ui.available_width(), 12.0),
             egui::Sense::hover(),
         );
-        widgets::segment_strip(ui.painter(), strip_rect, p, Some(item));
+        widgets::segment_strip_animated(ui.painter(), strip_rect, p, Some(item), ui.input(|i| i.time));
         ui.add_space(8.0);
 
         let inner_w = (ui.available_width() - 12.0).max(360.0);

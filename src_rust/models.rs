@@ -14,6 +14,7 @@ pub mod status {
     pub const QUEUED: &str = "Queued";
     pub const CONNECTING: &str = "Connecting";
     pub const DOWNLOADING: &str = "Downloading";
+    pub const VERIFYING: &str = "Verifying";
     pub const PAUSED: &str = "Paused";
     pub const COMPLETED: &str = "Completed";
     pub const ERROR: &str = "Error";
@@ -227,7 +228,7 @@ impl DownloadItem {
 
     pub fn progress_percent(&self) -> f64 {
         if self.total_bytes <= 0 {
-            return if self.status == status::COMPLETED {
+            return if self.status == status::COMPLETED || self.status == status::VERIFYING {
                 100.0
             } else {
                 0.0

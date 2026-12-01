@@ -65,9 +65,11 @@ pub fn cell_texts(item: &DownloadItem) -> [String; 8] {
         format_bytes(item.downloaded_bytes)
     };
 
-    // `etaStr` (`MainForm.cs:1031`): kosong bila Completed atau speed <= 1.0.
+    // `etaStr` (`MainForm.cs:1031`): kosong bila Completed atau speed <= 1.0, "Checking..." saat Verifying.
     let time_left = if item.status == status::COMPLETED {
         String::new()
+    } else if item.status == status::VERIFYING {
+        "Checking...".to_string()
     } else if item.speed_bps > 1.0 {
         format!("{} left", format_eta(rem, item.speed_bps))
     } else {
@@ -272,6 +274,8 @@ pub fn draw_table(
     }
 
     let now_ms = (ui.input(|i| i.time) * 1000.0) as u64;
+    let time_secs = ui.input(|i| i.time);
+    let mut any_verifying = false;
     let mut event: Option<viewmodel::RowEvent> = None;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -372,6 +376,7 @@ pub fn draw_table(
                             painter.circle_filled(Pos2::new(cx + 11.0, pill_rect.center().y), 3.5, dot_col);
                             let label_col = if item.status == status::DOWNLOADING
                                 || item.status == status::CONNECTING
+                                || item.status == status::VERIFYING
                                 || item.status == status::COMPLETED
                                 || item.status == status::PAUSED
                                 || item.status == status::ERROR
@@ -380,10 +385,16 @@ pub fn draw_table(
                             } else {
                                 p.text_secondary
                             };
+                            let status_text = if item.status == status::VERIFYING {
+                                any_verifying = true;
+                                format!("Verifying{}", widgets::verifying_dots(time_secs))
+                            } else {
+                                cells[2].clone()
+                            };
                             painter.text(
                                 Pos2::new(cx + 20.0, pill_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                &cells[2],
+                                &status_text,
                                 cell_font.clone(),
                                 label_col,
                             );
@@ -404,25 +415,30 @@ pub fn draw_table(
                                 Pos2::new(tx, pill_rect.center().y + 3.5),
                                 vec2(bar_w, 6.0),
                             );
-                            let (left_c, right_c) = if item.status == status::COMPLETED {
-                                (p.accent_success, p.accent_success)
-                            } else if item.status == status::PAUSED {
-                                (p.accent_paused, p.accent_paused)
-                            } else if item.status == status::ERROR {
-                                (p.accent_danger, p.accent_danger)
+                            if item.status == status::VERIFYING {
+                                any_verifying = true;
+                                widgets::verifying_meter(&painter, bar_rect, p, time_secs, None);
                             } else {
-                                (p.accent_cyan, p.accent_purple)
-                            };
-                            let ratio = (item.progress_percent() as f32) / 100.0;
-                            widgets::gradient_meter(
-                                &painter,
-                                bar_rect,
-                                ratio,
-                                left_c,
-                                right_c,
-                                p.bg_elevated,
-                                None,
-                            );
+                                let (left_c, right_c) = if item.status == status::COMPLETED {
+                                    (p.accent_success, p.accent_success)
+                                } else if item.status == status::PAUSED {
+                                    (p.accent_paused, p.accent_paused)
+                                } else if item.status == status::ERROR {
+                                    (p.accent_danger, p.accent_danger)
+                                } else {
+                                    (p.accent_cyan, p.accent_purple)
+                                };
+                                let ratio = (item.progress_percent() as f32) / 100.0;
+                                widgets::gradient_meter(
+                                    &painter,
+                                    bar_rect,
+                                    ratio,
+                                    left_c,
+                                    right_c,
+                                    p.bg_elevated,
+                                    None,
+                                );
+                            }
                         }
                         4 => {
                             let speed_col = if item.speed_bps > 0.0 {
@@ -436,6 +452,20 @@ pub fn draw_table(
                                 &cells[4],
                                 cell_font.clone(),
                                 speed_col,
+                            );
+                        }
+                        5 => {
+                            let col = if item.status == status::VERIFYING {
+                                p.accent_purple
+                            } else {
+                                p.text_secondary
+                            };
+                            painter.text(
+                                Pos2::new(cx + PAD, pill_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &cells[5],
+                                cell_font.clone(),
+                                col,
                             );
                         }
                         7 => {
@@ -462,6 +492,10 @@ pub fn draw_table(
                 }
             }
         });
+
+    if any_verifying {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+    }
 
     event
 }

@@ -184,6 +184,9 @@ pub fn status_accent(status: &str) -> Color32 {
     if lower.starts_with("downloading") || lower.starts_with("connecting") {
         return p.accent_on_surface;
     }
+    if lower.starts_with("verifying") {
+        return p.accent_purple;
+    }
     if lower.starts_with("paused") {
         return p.accent_paused;
     }

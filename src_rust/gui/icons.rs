@@ -101,19 +101,19 @@ pub fn paint_gradient_rounded_rect(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Pemetaan kategori item -> `(ikon_vektor, warna_aksen_halus)`.
+/// Pemetaan kategori item -> `(ikon_vektor, warna_aksen_halus)` persis `DarkTheme.GetCategoryAccentColor`.
 pub fn category_icon_and_tint(category: &str, p: &Palette) -> (&'static str, Color32) {
     match category {
-        "All Downloads" => ("globe", p.accent_primary),
-        "Programs" => ("programs", p.accent_cyan),
-        "Music" => ("music", p.accent_purple),
-        "Video" => ("video", Color32::from_rgb(244, 114, 182)),
-        "Documents" => ("documents", p.accent_active),
-        "Compressed" => ("compressed", p.accent_paused),
-        "General" => ("general", p.text_secondary),
+        "All Downloads" => ("globe", p.accent_cyan),
+        "Programs" => ("programs", Color32::from_rgb(104, 168, 255)),
+        "Music" => ("music", Color32::from_rgb(242, 139, 107)),
+        "Video" => ("video", Color32::from_rgb(228, 107, 242)),
+        "Documents" => ("documents", Color32::from_rgb(92, 214, 184)),
+        "Compressed" => ("compressed", Color32::from_rgb(245, 183, 79)),
+        "General" => ("general", Color32::from_rgb(141, 162, 200)),
         "Finished" => ("finished", p.accent_success),
-        "Unfinished" => ("unfinished", p.accent_cyan),
-        _ => ("general", p.text_secondary),
+        "Unfinished" => ("unfinished", p.accent_warn),
+        _ => ("general", Color32::from_rgb(141, 162, 200)),
     }
 }
 
@@ -355,6 +355,21 @@ pub fn draw_icon(painter: &Painter, rect: Rect, name: &str, color: Color32) {
             painter.circle_stroke(rect.center(), s * 0.34, stroke);
             painter.circle_filled(pt(0.50, 0.33), s * 0.055, color);
             painter.line_segment([pt(0.50, 0.46), pt(0.50, 0.72)], stroke);
+        }
+        "chrome" | "extension" => {
+            let c = rect.center();
+            let r_out = s * 0.36;
+            let r_in = s * 0.14;
+            let t_len = (r_out * r_out - r_in * r_in).sqrt();
+            painter.circle_stroke(c, r_out, stroke);
+            painter.circle_stroke(c, r_in, stroke);
+            for deg in [-90.0f32, 30.0, 150.0] {
+                let rad = deg.to_radians();
+                let (sin, cos) = rad.sin_cos();
+                let start = c + vec2(cos * r_in, sin * r_in);
+                let end = start + vec2(-sin * t_len, cos * t_len);
+                painter.line_segment([start, end], thin);
+            }
         }
         _ => {
             painter.circle_filled(rect.center(), s * 0.24, color);

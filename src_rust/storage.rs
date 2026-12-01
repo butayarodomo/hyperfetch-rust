@@ -156,7 +156,10 @@ impl StorageManager {
             return Vec::new();
         };
         for item in &mut list {
-            if item.status == status::DOWNLOADING || item.status == status::CONNECTING {
+            if item.status == status::DOWNLOADING
+                || item.status == status::CONNECTING
+                || item.status == status::VERIFYING
+            {
                 item.status = status::PAUSED.to_string();
                 item.speed_bps = 0.0;
                 for seg in &mut item.segments {

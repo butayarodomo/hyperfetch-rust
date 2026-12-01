@@ -187,7 +187,11 @@ impl DownloadManager {
         let items = self.items();
         let active = items
             .iter()
-            .filter(|i| i.status == status::DOWNLOADING || i.status == status::CONNECTING)
+            .filter(|i| {
+                i.status == status::DOWNLOADING
+                    || i.status == status::CONNECTING
+                    || i.status == status::VERIFYING
+            })
             .count();
         let total = items.len();
         let downloads: Vec<serde_json::Value> =
@@ -215,6 +219,7 @@ impl DownloadManager {
                 q.iter().any(|i| {
                     i.status == status::DOWNLOADING
                         || i.status == status::CONNECTING
+                        || i.status == status::VERIFYING
                         || i.status == status::QUEUED
                 })
             };
@@ -340,7 +345,7 @@ impl DownloadManager {
             let mut q = self.inner.queue.lock().unwrap();
             match q.iter_mut().find(|i| i.id == id) {
                 Some(item) => {
-                    if item.status != status::COMPLETED {
+                    if item.status != status::COMPLETED && item.status != status::VERIFYING {
                         item.status = status::PAUSED.to_string();
                         item.speed_bps = 0.0;
                         for seg in &mut item.segments {
@@ -369,7 +374,7 @@ impl DownloadManager {
         let can_start = {
             let q = self.inner.queue.lock().unwrap();
             q.iter()
-                .any(|i| i.id == id && i.status != status::COMPLETED)
+                .any(|i| i.id == id && i.status != status::COMPLETED && i.status != status::VERIFYING)
         };
         if !can_start {
             return false;
@@ -455,6 +460,7 @@ impl DownloadManager {
             q.iter()
                 .filter(|i| {
                     i.status != status::COMPLETED
+                        && i.status != status::VERIFYING
                         && i.status != status::DOWNLOADING
                         && i.status != status::CONNECTING
                         && i.status != status::QUEUED
@@ -476,6 +482,7 @@ impl DownloadManager {
                 .filter(|i| {
                     i.status == status::DOWNLOADING
                         || i.status == status::CONNECTING
+                        || i.status == status::VERIFYING
                         || i.status == status::QUEUED
                 })
                 .map(|i| i.id.clone())

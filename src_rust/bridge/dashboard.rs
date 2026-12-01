@@ -396,6 +396,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .st-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
   .st-dot.done { background: var(--success); }
   .st-dot.active { background: var(--accent-cyan); }
+  .st-dot.verifying { background: var(--accent-purple); }
   .st-dot.paused { background: var(--paused); }
   .st-dot.error { background: var(--danger); }
   .prog-label { font-size: 11px; color: var(--text-main); font-weight: 600; margin-bottom: 4px; }
@@ -407,6 +408,15 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
     height: 100%; border-radius: 3px;
     background: linear-gradient(90deg, var(--accent-cyan), var(--accent-purple));
   }
+  .prog-fill.verifying {
+    background: linear-gradient(90deg, var(--accent-cyan), var(--accent-purple), var(--accent-cyan));
+    background-size: 200% 100%;
+    animation: verifyPulse 1.2s linear infinite;
+  }
+  @keyframes verifyPulse {
+    0% { background-position: 0% 50%; }
+    100% { background-position: 200% 50%; }
+  }
   .prog-fill.done { background: var(--success); }
   .prog-fill.paused { background: var(--paused); }
   .prog-fill.error { background: var(--danger); }
@@ -417,6 +427,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   }
   .row-btn:hover { color: var(--text-main); border-color: var(--border-strong); }
   .row-btn.danger:hover { color: var(--danger); border-color: var(--danger); }
+  .row-btn:disabled { opacity: 0.45; cursor: not-allowed; }
   /* Footer Segment Bar */
   .footer {
     height: 38px;
@@ -676,10 +687,15 @@ function renderRows() {
   tbody.innerHTML = list.map(it => {
     const pct = Math.min(100, Math.max(0, it.ProgressPercent || 0)).toFixed(1);
     const done = it.Status === 'Completed';
+    const verifying = it.Status === 'Verifying';
     const active = it.Status === 'Downloading' || it.Status === 'Connecting';
     const paused = it.Status === 'Paused';
     const err = it.Status === 'Error';
-    const stClass = done ? 'done' : (active ? 'active' : (paused ? 'paused' : (err ? 'error' : '')));
+    const stClass = done ? 'done' : (verifying ? 'verifying' : (active ? 'active' : (paused ? 'paused' : (err ? 'error' : ''))));
+    const stLabel = verifying ? 'Verifying...' : (it.Status || '');
+    const speedLabel = verifying ? 'Checking...' : (it.SpeedBps > 1 ? fmtBytes(it.SpeedBps) + '/s' : '--');
+    const toggleDisabled = (verifying || done) ? 'disabled' : '';
+    const toggleLabel = (it.Status === 'Downloading' || verifying) ? 'Pause' : 'Resume';
     const segs = it.Segments || [];
     const sel = it.Id === selectedId ? 'selected' : '';
     const check = it.Id === selectedId ? '✓' : '';
@@ -695,16 +711,16 @@ function renderRows() {
         </div>
       </td>
       <td>${fmtBytes(it.DownloadedBytes)} / ${fmtBytes(it.TotalBytes)}</td>
-      <td><span class="st-wrap"><span class="st-dot ${stClass}"></span>${escHtml(it.Status)}</span></td>
+      <td><span class="st-wrap"><span class="st-dot ${stClass}"></span>${escHtml(stLabel)}</span></td>
       <td>
         <div class="prog-label">${pct}%</div>
         <div class="prog-track"><div class="prog-fill ${stClass}" style="width:${pct}%"></div></div>
       </td>
-      <td>${it.SpeedBps > 1 ? fmtBytes(it.SpeedBps) + '/s' : '--'}</td>
+      <td>${speedLabel}</td>
       <td>${segs.length} / ${it.MaxConnections}</td>
       <td>
         <div class="act-group" onclick="event.stopPropagation()">
-          <button class="row-btn" onclick="sendAct('${escHtml(it.Id)}','toggle')">${it.Status === 'Downloading' ? 'Pause' : 'Resume'}</button>
+          <button class="row-btn" ${toggleDisabled} onclick="sendAct('${escHtml(it.Id)}','toggle')">${toggleLabel}</button>
           <button class="row-btn danger" onclick="sendAct('${escHtml(it.Id)}','delete')">Delete</button>
         </div>
       </td>
@@ -721,10 +737,14 @@ function renderFooter() {
     return;
   }
   const pct = (it.ProgressPercent || 0).toFixed(1);
-  cap.textContent = `${it.FileName} · ${pct}% (${fmtBytes(it.DownloadedBytes)} / ${fmtBytes(it.TotalBytes)})`;
+  cap.textContent = it.Status === 'Verifying'
+    ? `${it.FileName} · 100.0% (Verifying...)`
+    : `${it.FileName} · ${pct}% (${fmtBytes(it.DownloadedBytes)} / ${fmtBytes(it.TotalBytes)})`;
   const segs = it.Segments || [];
   if (it.Status === 'Completed') {
     bar.innerHTML = `<div style="position:absolute;inset:0;background:var(--success)"></div>`;
+  } else if (it.Status === 'Verifying') {
+    bar.innerHTML = `<div class="prog-fill verifying" style="position:absolute;inset:0;border-radius:0"></div>`;
   } else if (it.TotalBytes > 0 && segs.length > 0) {
     bar.innerHTML = segs.map(s => {
       const left = (s.StartByte / it.TotalBytes * 100).toFixed(2);

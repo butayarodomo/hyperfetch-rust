@@ -624,6 +624,18 @@ mod storage {
     }
 
     #[test]
+    fn load_downloads_pauses_verifying_items_on_restart() {
+        let sm = StorageManager::with_base(base("dl_verifying"));
+        let mut item = DownloadItem::new("https://example.com/v.bin");
+        item.status = status::VERIFYING.into();
+        item.speed_bps = 0.0;
+        sm.save_downloads(&[item]);
+        let back = sm.load_downloads();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].status, status::PAUSED);
+    }
+
+    #[test]
     fn item_meta_is_written_atomically_and_replaced() {
         let b = base("meta");
         let sm = StorageManager::with_base(&b);
@@ -1100,6 +1112,37 @@ mod runner_single {
             )
         );
         assert!(rx.try_recv().is_ok(), "runner harus mengirim update ke channel");
+    }
+
+    #[tokio::test]
+    async fn runner_emits_verifying_status_before_completed() {
+        let payload: Vec<u8> = (0..(128 * 1024u32)).map(|i| (i % 199) as u8).collect();
+        let srv = super::servers::RangeLieServer::new(18962, payload).await;
+        let dir = super::scratch("run_verifying_status");
+        let mut item = DownloadItem::new(&srv.url);
+        item.save_path = dir.join("verify.bin").to_string_lossy().into_owned();
+        item.max_connections = 1;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = tokio::sync::watch::channel(false);
+        drop(ctl_tx);
+        let runner = DownloadRunner::new(item, dir, tx);
+        let final_item = runner.run(ctl_rx).await;
+
+        assert_eq!(final_item.status, status::COMPLETED, "err={:?}", final_item.error_message);
+        let mut statuses = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            statuses.push(ev.status);
+        }
+        let v_idx = statuses
+            .iter()
+            .position(|s| s == status::VERIFYING)
+            .expect("harus mengirim status Verifying sebelum Completed");
+        let c_idx = statuses
+            .iter()
+            .rposition(|s| s == status::COMPLETED)
+            .expect("harus mengirim status Completed di akhir");
+        assert!(v_idx < c_idx, "Verifying harus muncul sebelum Completed: {statuses:?}");
     }
 
     // `.exe` dengan header PE yang mengklaim lebih banyak byte daripada yang ada: gate
@@ -3829,8 +3872,13 @@ mod native_host {
     fn spawn_daemon_once_false_when_exe_missing() {
         let missing = std::path::PathBuf::from("C:/tidak/ada/hyperfetch.exe");
         assert!(!spawn_daemon_once(Some(&missing)));
-        // Hint None: cari hyperfetch.exe di direktori exe tes (target/.../deps) -> tidak ada.
-        assert!(!spawn_daemon_once(None));
+        // Hint None hanya harus false bila paket sistem Linux juga tidak terpasang.
+        let system_installed = cfg!(not(windows))
+            && (std::path::Path::new("/usr/bin/hyperfetch").is_file()
+                || std::path::Path::new("/usr/local/bin/hyperfetch").is_file());
+        if !system_installed {
+            assert!(!spawn_daemon_once(None));
+        }
     }
 
     /// `spawn_daemon_once` memakai `exe_hint`: exe yang ada -> true, exe hilang -> false.
@@ -4045,6 +4093,8 @@ mod gui_theme {
         assert_eq!(theme::status_accent("Finished"), p.accent_success);
         assert_eq!(theme::status_accent("Downloading"), p.accent_on_surface);
         assert_eq!(theme::status_accent("Connecting"), p.accent_on_surface);
+        assert_eq!(theme::status_accent("Verifying"), p.accent_purple);
+        assert_eq!(theme::status_accent("Verifying file integrity..."), p.accent_purple);
         assert_eq!(theme::status_accent("Paused"), p.accent_paused);
         assert_eq!(theme::status_accent("Error"), p.accent_danger);
 
@@ -4634,6 +4684,16 @@ mod gui_table {
         let cc = cell_texts(&c);
         assert_eq!(cc[1], format_bytes(1234), "Size tanpa total = format_bytes(downloaded)");
         assert_eq!(cc[5], "", "Time Left tanpa speed harus kosong");
+
+        // (d) Verifying -> status "Verifying", Progress "100.0%", Time Left "Checking...".
+        let mut d = base();
+        d.status = status::VERIFYING.to_string();
+        d.downloaded_bytes = d.total_bytes;
+        d.speed_bps = 0.0;
+        let cd = cell_texts(&d);
+        assert_eq!(cd[2], status::VERIFYING, "Status = Verifying");
+        assert_eq!(cd[3], "100.0%", "Progress verifying = 100.0%");
+        assert_eq!(cd[5], "Checking...", "Time Left verifying = Checking...");
     }
 
     /// `row_at`: header bukan baris, clamp ke jumlah baris, dan offset `scroll` menggeser.
@@ -4791,6 +4851,24 @@ mod gui_window {
 
         item.status = status::COMPLETED.to_string();
         assert!(!pause_button_enabled(&item), "Completed tidak bisa pause");
+    }
+
+    #[test]
+    fn verifying_state_updates_title_and_disables_pause_or_open() {
+        let dir = super::scratch("gui_window_verifying");
+        let path = dir.join("v.bin");
+        std::fs::write(&path, b"payload").unwrap();
+
+        let mut item = active_item();
+        item.save_path = path.to_string_lossy().into_owned();
+        item.downloaded_bytes = item.total_bytes;
+        item.status = status::VERIFYING.to_string();
+        let popup = PopupState::new(&item.id);
+
+        assert_eq!(window_title(&popup, &item), "Verifying - x.bin");
+        assert!(buttons(&popup, &item).contains(&"Pause"));
+        assert!(!pause_button_enabled(&item), "Verifying tidak bisa pause");
+        assert!(!open_file_enabled(&item), "Open file nonaktif selama Verifying");
     }
 
     /// `Open file` hidup hanya bila `Completed` DAN berkas benar-benar ada di `save_path`

@@ -545,7 +545,7 @@ impl HyperFetchApp {
                 let prev = self.last_statuses.insert(it.id.clone(), it.status.clone());
                 let now_active = matches!(
                     it.status.as_str(),
-                    status::QUEUED | status::CONNECTING | status::DOWNLOADING
+                    status::QUEUED | status::CONNECTING | status::DOWNLOADING | status::VERIFYING
                 );
                 if is_new && now_active && self.config.show_progress_dialog_on_capture {
                     self.shell.ui.popup_for(it);
@@ -730,10 +730,35 @@ impl HyperFetchApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(12.0);
+                        widgets::search_pill(
+                            ui,
+                            p,
+                            "Search in the List",
+                            &mut self.shell.ui.query,
+                            244.0,
+                        );
+                        let query = self.shell.ui.query.clone();
+                        self.shell.ui.set_query(&query);
+
+                        ui.add_space(8.0);
                         let is_light = theme::is_light();
                         let theme_label = if is_light { "White" } else { "Dark" };
                         let theme_icon = if is_light { "sun" } else { "moon" };
-                        if header_pill_button(ui, p, theme_icon, theme_label).clicked() {
+                        let theme_icon_col = if is_light {
+                            p.accent_warn
+                        } else {
+                            p.accent_cyan
+                        };
+                        if header_pill_button_tinted(
+                            ui,
+                            p,
+                            theme_icon,
+                            theme_icon_col,
+                            theme_label,
+                            28.0,
+                        )
+                        .clicked()
+                        {
                             self.handle_tray_event(TrayCommand::ToggleTheme);
                             self.config.theme_mode = self.shell.theme_mode.clone();
                             self.options_form.light_theme =
@@ -812,17 +837,6 @@ impl HyperFetchApp {
                                     ui.close();
                                 }
                             });
-
-                        ui.add_space(8.0);
-                        widgets::search_pill(
-                            ui,
-                            p,
-                            "Search in the List",
-                            &mut self.shell.ui.query,
-                            232.0,
-                        );
-                        let query = self.shell.ui.query.clone();
-                        self.shell.ui.set_query(&query);
                     });
                 });
                 ui.painter().hline(
@@ -934,8 +948,10 @@ impl HyperFetchApp {
                         self.shell.ui.set_category(cat);
                     }
 
-                    // Jarak garis pemisah di bawah `STATUS` disamakan proporsional dengan garis di atas `STATUS`.
-                    ui.add_space(6.0);
+                    // Anchor footer Bridge + Version ke bagian bawah kartu sidebar (paritas railFooter DockStyle.Bottom C#).
+                    let footer_h = 46.0;
+                    let spare = (ui.available_height() - footer_h).max(8.0);
+                    ui.add_space(spare);
                     ui.separator();
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
@@ -987,7 +1003,6 @@ impl HyperFetchApp {
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ui, |ui| {
-                let bar_rect = ui.max_rect();
                 ui.horizontal_centered(|ui| {
                     if widgets::add_url_pill_button(ui, p, "Add URL").clicked() {
                         self.toolbar_action("Add URL");
@@ -1046,8 +1061,15 @@ impl HyperFetchApp {
 
                     widgets::toolbar_divider(ui, p);
 
-                    if widgets::icon_toolbar_button(ui, p, "Open Folder", "folder", None, has_sel)
-                        .clicked()
+                    if widgets::icon_toolbar_button(
+                        ui,
+                        p,
+                        "Open Folder",
+                        "folder",
+                        Some(p.accent_cyan),
+                        has_sel,
+                    )
+                    .clicked()
                     {
                         self.toolbar_action("Open Folder");
                     }
@@ -1058,17 +1080,21 @@ impl HyperFetchApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if header_pill_button(ui, p, "globe", "Chrome Extension").clicked() {
+                        if header_pill_button_tinted(
+                            ui,
+                            p,
+                            "chrome",
+                            p.accent_cyan,
+                            "Chrome Extension",
+                            32.0,
+                        )
+                        .clicked()
+                        {
                             self.extension_status = None;
                             self.shell.extension_dialog = true;
                         }
                     });
                 });
-                ui.painter().hline(
-                    bar_rect.min.x..=bar_rect.max.x,
-                    bar_rect.max.y - 0.5,
-                    egui::Stroke::new(1.0, p.border_subtle),
-                );
             });
     }
 
@@ -1122,7 +1148,19 @@ impl HyperFetchApp {
                     ui.add_space(12.0);
                     let (seg_rect, _) =
                         ui.allocate_exact_size(egui::vec2(180.0, 12.0), egui::Sense::hover());
-                    widgets::segment_strip(ui.painter(), seg_rect, p, active_item.as_ref());
+                    widgets::segment_strip_animated(
+                        ui.painter(),
+                        seg_rect,
+                        p,
+                        active_item.as_ref(),
+                        ui.input(|i| i.time),
+                    );
+                    if active_item
+                        .as_ref()
+                        .is_some_and(|it| it.status == status::VERIFYING)
+                    {
+                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    }
                     ui.add_space(8.0);
                     if let Some(item) = active_item.as_ref() {
                         let caption = format!(
@@ -1904,7 +1942,10 @@ impl HyperFetchApp {
                 if wake_root {
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
-                if item.status == status::DOWNLOADING || item.status == status::CONNECTING {
+                if item.status == status::DOWNLOADING
+                    || item.status == status::CONNECTING
+                    || item.status == status::VERIFYING
+                {
                     ctx.request_repaint_after(Duration::from_millis(250));
                 }
             });
@@ -2028,9 +2069,12 @@ fn monitor_work_area_points(
     egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))
 }
 
-/// Status yang dihitung "berjalan" — sama dengan `activeCount` C# (`MainForm.cs:1087`).
+/// Status yang dihitung "berjalan" — sama dengan `activeCount` C# (`MainForm.cs:1087`),
+/// termasuk fase `Verifying` agar tray/footer tidak tampak berhenti di 100%.
 fn is_running(item: &DownloadItem) -> bool {
-    item.status == status::DOWNLOADING || item.status == status::CONNECTING
+    item.status == status::DOWNLOADING
+        || item.status == status::CONNECTING
+        || item.status == status::VERIFYING
 }
 
 /// Hitung jumlah item per kategori/status untuk badge angka di sidebar.
@@ -2052,47 +2096,54 @@ fn category_count(items: &[DownloadItem], category: &str) -> usize {
     }
 }
 
-/// Pil utilitas di kanan bilah header (Theme: Dark / White).
-fn header_pill_button(
+/// Pil utilitas berlebar proporsional di kanan header/toolbar (Theme & Chrome Extension).
+fn header_pill_button_tinted(
     ui: &mut egui::Ui,
     p: &theme::Palette,
     icon_name: &str,
+    icon_color: egui::Color32,
     label: &str,
+    height: f32,
 ) -> egui::Response {
-    let w = (label.len() as f32 * 6.8 + 40.0).max(74.0);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
+    let font_id = egui::FontId::proportional(11.5);
+    let temp_galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, p.text_primary));
+    let pad_l = 12.0;
+    let icon_sz = 13.0;
+    let gap = 6.0;
+    let pad_r = 12.0;
+    let w = (pad_l + icon_sz + gap + temp_galley.size().x + pad_r).ceil();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, height), egui::Sense::click());
     let hovered = resp.hovered();
     let painter = ui.painter();
+    let radius = height * 0.5;
 
     painter.rect_filled(
         rect,
-        14.0,
+        radius,
         if hovered { p.hover_wash } else { p.bg_surface },
     );
     painter.rect_stroke(
         rect,
-        14.0,
+        radius,
         egui::Stroke::new(1.0, if hovered { p.border_strong } else { p.border_subtle }),
         egui::StrokeKind::Inside,
     );
 
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.min.x + 15.0, rect.center().y),
-        egui::vec2(13.0, 13.0),
+        egui::pos2(rect.min.x + pad_l + icon_sz * 0.5, rect.center().y),
+        egui::vec2(icon_sz, icon_sz),
     );
-    icons::draw_icon(
-        painter,
-        icon_rect,
-        icon_name,
-        if hovered { p.accent_on_surface } else { p.text_secondary },
+    icons::draw_icon(painter, icon_rect, icon_name, icon_color);
+    let text_pos = egui::pos2(
+        rect.min.x + pad_l + icon_sz + gap,
+        rect.center().y - temp_galley.size().y * 0.5,
     );
-    painter.text(
-        egui::pos2(rect.min.x + 28.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(11.5),
-        if hovered { p.text_primary } else { p.text_secondary },
-    );
+    let text_col = if hovered {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    painter.galley(text_pos, temp_galley, text_col);
     resp
 }
 
@@ -2147,7 +2198,7 @@ fn header_speed_pill_button(
         if hovered || active_limit {
             p.accent_on_surface
         } else {
-            p.text_secondary
+            p.accent_cyan
         },
     );
 
@@ -2272,7 +2323,6 @@ fn draw_rail_row(
         painter.rect_filled(rect, 7.0, p.hover_wash);
     }
 
-    let indent_px = if indented { 14.0 } else { 0.0 };
     let chev_hit_max_x = rect.min.x + 22.0;
 
     if let Some(chev) = chevron_icon {
@@ -2284,45 +2334,42 @@ fn draw_rail_row(
     }
 
     let (icon_name, tint) = icons::category_icon_and_tint(category, p);
-    let icon_x = rect.min.x + 25.0 + indent_px;
+    let icon_x = if chevron_icon.is_some() {
+        rect.min.x + 27.0
+    } else if indented {
+        rect.min.x + 31.0
+    } else {
+        rect.min.x + 17.0
+    };
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(icon_x, rect.center().y),
         egui::vec2(14.0, 14.0),
     );
-    let icon_col = if selected {
-        tint
-    } else if hovered {
-        tint
-    } else {
-        p.text_secondary
-    };
-    icons::draw_icon(painter, icon_rect, icon_name, icon_col);
+    icons::draw_icon(painter, icon_rect, icon_name, tint);
 
     painter.text(
-        egui::pos2(icon_x + 14.0, rect.center().y),
+        egui::pos2(icon_x + 13.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         category,
         egui::FontId::proportional(12.0),
-        if selected || hovered {
+        if selected || hovered || !indented {
             p.text_primary
         } else {
             p.text_secondary
         },
     );
 
-    if count > 0 || !indented {
-        painter.text(
-            egui::pos2(rect.max.x - 10.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            count.to_string(),
-            egui::FontId::proportional(11.0),
-            if selected {
-                p.accent_on_surface
-            } else {
-                p.text_muted
-            },
-        );
-    }
+    painter.text(
+        egui::pos2(rect.max.x - 10.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        count.to_string(),
+        egui::FontId::proportional(11.0),
+        if selected {
+            p.accent_on_surface
+        } else {
+            p.text_muted
+        },
+    );
 
     if resp.clicked() {
         let chev_clicked = chevron_icon.is_some()

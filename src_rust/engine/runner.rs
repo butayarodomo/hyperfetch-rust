@@ -567,6 +567,7 @@ impl DownloadRunner {
             apply_cached_geo(&mut self.item);
             self.item.speed_bps = 0.0;
             if matches!(outcome, Outcome::Completed) {
+                self.item.status = status::VERIFYING.into();
                 send_update(&self.tx, &self.item);
             }
             settle_async(&mut self.item, &storage, outcome).await;
@@ -601,6 +602,7 @@ impl DownloadRunner {
         apply_cached_geo(&mut self.item);
         self.item.speed_bps = 0.0;
         if matches!(outcome, Outcome::Completed) {
+            self.item.status = status::VERIFYING.into();
             send_update(&self.tx, &self.item);
         }
         settle_async(&mut self.item, &storage, outcome).await;

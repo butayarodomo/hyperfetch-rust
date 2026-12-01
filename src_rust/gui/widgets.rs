@@ -189,38 +189,96 @@ pub fn gradient_meter(
     }
 }
 
+/// Titik animasi `"."`, `".."`, `"..."` saat fase verifikasi berjalan.
+pub fn verifying_dots(time_secs: f64) -> &'static str {
+    match ((time_secs.max(0.0) * 2.5) as usize) % 3 {
+        0 => ".",
+        1 => "..",
+        _ => "...",
+    }
+}
+
+/// Bilah meteran 100% beranimasi kilau (shimmer) untuk tahap verifikasi/hashing.
+pub fn verifying_meter(
+    painter: &egui::Painter,
+    rect: Rect,
+    p: &theme::Palette,
+    time_secs: f64,
+    border: Option<Color32>,
+) {
+    gradient_meter(
+        painter,
+        rect,
+        1.0,
+        p.accent_cyan,
+        p.accent_purple,
+        p.bg_elevated,
+        border,
+    );
+    if rect.width() <= 4.0 || rect.height() <= 2.0 {
+        return;
+    }
+    let radius = rect.height() * 0.5;
+    let phase = (time_secs.max(0.0) * 0.85).fract() as f32;
+    let band_w = (rect.width() * 0.28).max(18.0);
+    let band_x = rect.min.x - band_w + phase * (rect.width() + band_w);
+    let band_rect = Rect::from_min_size(Pos2::new(band_x, rect.min.y), vec2(band_w, rect.height()));
+    let inner_w = band_w * 0.45;
+    let inner_rect = Rect::from_min_size(
+        Pos2::new(band_x + (band_w - inner_w) * 0.5, rect.min.y),
+        vec2(inner_w, rect.height()),
+    );
+    let clipped = painter.with_clip_rect(rect);
+    clipped.rect_filled(band_rect, radius, Color32::from_rgba_unmultiplied(255, 255, 255, 55));
+    clipped.rect_filled(inner_rect, radius, Color32::from_rgba_unmultiplied(255, 255, 255, 100));
+}
+
+/// Versi penuh `meter_rule` dengan animasi shimmer untuk status `Verifying`.
+pub fn verifying_meter_rule(ui: &mut egui::Ui, p: &theme::Palette, time_secs: f64) {
+    let (rect, _resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), theme::METER_HEIGHT),
+        Sense::hover(),
+    );
+    verifying_meter(ui.painter(), rect, p, time_secs, Some(p.border_subtle));
+}
+
 /// Pil pencarian header (`Search in the List` + ikon kaca pembesar di kiri).
 pub fn search_pill(ui: &mut egui::Ui, p: &theme::Palette, hint: &str, text: &mut String, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 14.0, p.bg_surface);
-    painter.rect_stroke(
-        rect,
-        14.0,
-        Stroke::new(1.0, p.border_subtle),
-        egui::StrokeKind::Inside,
-    );
+    ui.allocate_ui_with_layout(
+        vec2(width, 28.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(vec2(width, 28.0));
+            ui.set_max_size(vec2(width, 28.0));
+            let rect = ui.max_rect();
+            let painter = ui.painter();
+            painter.rect_filled(rect, 14.0, p.bg_surface);
+            painter.rect_stroke(
+                rect,
+                14.0,
+                Stroke::new(1.0, p.border_subtle),
+                egui::StrokeKind::Inside,
+            );
 
-    let icon_rect = Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), vec2(13.0, 13.0));
-    icons::draw_icon(painter, icon_rect, "search", p.text_muted);
+            let icon_rect =
+                Rect::from_center_size(Pos2::new(rect.min.x + 15.0, rect.center().y), vec2(13.0, 13.0));
+            icons::draw_icon(painter, icon_rect, "search", p.text_muted);
 
-    let text_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x + 30.0, rect.min.y),
-        Pos2::new(rect.max.x - 10.0, rect.max.y),
+            ui.add_space(30.0);
+            let edit_w = (width - 40.0).max(40.0);
+            ui.add_sized(
+                vec2(edit_w, 28.0),
+                egui::TextEdit::singleline(text)
+                    .hint_text(egui::RichText::new(hint).size(11.5).color(p.text_muted))
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .font(FontId::proportional(11.5))
+                    .text_color(p.text_primary)
+                    .desired_width(edit_w),
+            );
+        },
     );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-        ui.add(
-            egui::TextEdit::singleline(text)
-                .hint_text(egui::RichText::new(hint).size(11.5).color(p.text_muted))
-                .frame(egui::Frame::NONE)
-                .margin(egui::Margin::ZERO)
-                .align(egui::Align2::LEFT_CENTER)
-                .min_size(text_rect.size())
-                .font(FontId::proportional(11.5))
-                .text_color(p.text_primary)
-                .desired_width(text_rect.width()),
-        );
-    });
 }
 
 /// Tombol utama `Add URL` berbentuk pil: ikon tautan di kiri, label teks, dan badge
@@ -336,6 +394,17 @@ pub fn toolbar_divider(ui: &mut egui::Ui, p: &theme::Palette) {
 
 /// Bilah peta segmen byte langsung di footer (`SegmentVisualizerPanel`).
 pub fn segment_strip(painter: &egui::Painter, rect: Rect, p: &theme::Palette, item: Option<&DownloadItem>) {
+    segment_strip_animated(painter, rect, p, item, 0.0);
+}
+
+/// Bilah peta segmen byte dengan dukungan animasi shimmer saat `Verifying`.
+pub fn segment_strip_animated(
+    painter: &egui::Painter,
+    rect: Rect,
+    p: &theme::Palette,
+    item: Option<&DownloadItem>,
+    time_secs: f64,
+) {
     let radius = (rect.height() * 0.5).min(6.0);
     painter.rect_filled(rect, radius, p.bg_elevated);
     painter.rect_stroke(
@@ -351,6 +420,19 @@ pub fn segment_strip(painter: &egui::Painter, rect: Rect, p: &theme::Palette, it
 
     let inner = rect.shrink(1.0);
     if inner.width() <= 2.0 || inner.height() <= 2.0 {
+        return;
+    }
+
+    if item.status == status::VERIFYING {
+        verifying_meter(painter, inner, p, time_secs, None);
+        let parts = item.segments.len().max(item.max_connections.max(1) as usize);
+        for i in 1..parts {
+            let x = inner.min.x + inner.width() * (i as f32 / parts as f32);
+            painter.line_segment(
+                [Pos2::new(x, inner.min.y + 1.0), Pos2::new(x, inner.max.y - 1.0)],
+                Stroke::new(1.0, p.bg_canvas),
+            );
+        }
         return;
     }
 
