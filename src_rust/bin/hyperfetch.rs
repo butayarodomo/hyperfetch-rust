@@ -24,7 +24,7 @@ use std::time::Duration;
 use hyperfetch::app::cli::parse_args;
 use hyperfetch::app::manager::DownloadManager;
 use hyperfetch::bridge::server::{LocalApiServer, LocalApiServerHandle};
-use hyperfetch::gui::app::{HyperFetchApp, WINDOW_SIZE};
+use hyperfetch::gui::app::{HyperFetchApp, WINDOW_MIN_SIZE, WINDOW_SIZE};
 #[cfg(not(unix))]
 use hyperfetch::gui::tray::request_show_dashboard;
 use hyperfetch::gui::tray::{
@@ -122,12 +122,39 @@ struct GuiRunner {
     hide_enforce_frames: u8,
     /// `false` pada backend Wayland yang tidak mendukung `set_visible(false)`.
     supports_window_hide: bool,
+    /// `true` bila start dengan `--tray`: saat pertama kali ditampilkan, pastikan ukuran &
+    /// posisi window utama dipulihkan ke `WINDOW_SIZE` di tengah layar.
+    needs_initial_restore_layout: bool,
+    /// Cek ukuran awal beberapa frame pertama saat window terlihat agar WM/XWayland tidak
+    /// mengecilkan jendela di bawah `WINDOW_MIN_SIZE`.
+    startup_size_check_frames: u8,
     /// Listener thread wake single-instance (Windows event / Unix socket).
     #[cfg(any(windows, unix))]
     wake_listener: Option<WakeListener>,
 }
 
 impl GuiRunner {
+    fn ensure_window_size_and_center(ctx: &egui::Context, force: bool) {
+        let too_small = ctx
+            .input(|i| i.viewport().inner_rect)
+            .is_some_and(|r| {
+                r.width() < WINDOW_SIZE.0 - 20.0 || r.height() < WINDOW_SIZE.1 - 20.0
+            });
+        if force || too_small {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                WINDOW_SIZE.0,
+                WINDOW_SIZE.1,
+            )));
+            if let Some(mon_sz) = ctx.input(|i| i.viewport().monitor_size) {
+                if mon_sz.x > 0.0 && mon_sz.y > 0.0 {
+                    let x = ((mon_sz.x - WINDOW_SIZE.0) * 0.5).max(0.0);
+                    let y = ((mon_sz.y - WINDOW_SIZE.1) * 0.5).max(0.0);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                }
+            }
+        }
+    }
+
     fn shutdown_background(&mut self) {
         #[cfg(any(windows, unix))]
         if let Some(mut listener) = self.wake_listener.take() {
@@ -172,8 +199,14 @@ impl eframe::App for GuiRunner {
             if self.supports_window_hide {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
+            Self::ensure_window_size_and_center(ctx, self.needs_initial_restore_layout);
+            self.needs_initial_restore_layout = false;
+            self.startup_size_check_frames = 5;
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
+        } else if self.app.shell().ui.dashboard_visible() && self.startup_size_check_frames > 0 {
+            self.startup_size_check_frames -= 1;
+            Self::ensure_window_size_and_center(ctx, false);
         } else if self.supports_window_hide && !self.app.shell().ui.dashboard_visible() {
             if self.hide_enforce_frames > 0
                 || ctx.input(|i| i.viewport().visible()) == Some(true)
@@ -279,8 +312,10 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
                 height: icon_h,
             }))
             .with_inner_size([WINDOW_SIZE.0, WINDOW_SIZE.1])
+            .with_min_inner_size([WINDOW_MIN_SIZE.0, WINDOW_MIN_SIZE.1])
             // `--tray`: sembunyikan sejak awal + paksa ulang di `logic` setelah frame pertama `eframe`.
             .with_visible(!hidden),
+        centered: true,
         wgpu_options: platform::safe_wgpu_configuration(),
         ..Default::default()
     };
@@ -325,6 +360,8 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
                 wake_requested,
                 hide_enforce_frames: if hidden && supports_window_hide { 3 } else { 0 },
                 supports_window_hide,
+                needs_initial_restore_layout: hidden,
+                startup_size_check_frames: if hidden { 0 } else { 5 },
                 #[cfg(any(windows, unix))]
                 wake_listener,
             }))

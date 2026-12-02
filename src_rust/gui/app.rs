@@ -31,6 +31,8 @@ use crate::models::{status, AppConfig, DownloadItem};
 
 /// Ukuran window utama (px logis), paritas `MainForm` client area 1180x700.
 pub const WINDOW_SIZE: (f32, f32) = (1180.0, 700.0);
+/// Ukuran minimum window utama agar rail, toolbar (termasuk Chrome Extension), dan tabel 8 kolom tetap proporsional tanpa tumpang tindih.
+pub const WINDOW_MIN_SIZE: (f32, f32) = (1120.0, 660.0);
 /// Tinggi `topMenuBar` C# (`MainForm.cs:204-228`).
 pub const HEADER_HEIGHT: f32 = 48.0;
 /// Lebar rail kategori C# (`MainForm.cs:226`: `rail.Width = 224`).
@@ -302,6 +304,9 @@ struct PopupBridge {
     captures: HashMap<u64, dialogs::CaptureConfirmForm>,
     capture_centers: HashMap<u64, egui::Pos2>,
     task_centers: HashMap<String, egui::Pos2>,
+    centered_capture_ids: HashSet<u64>,
+    centered_task_keys: HashSet<(&'static str, String)>,
+    sized_viewports: HashMap<egui::ViewportId, u8>,
     commands: Vec<PopupCommand>,
 }
 
@@ -1079,21 +1084,33 @@ impl HyperFetchApp {
                         self.toolbar_action("Settings");
                     }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if header_pill_button_tinted(
-                            ui,
-                            p,
-                            "chrome",
-                            p.accent_cyan,
-                            "Chrome Extension",
-                            32.0,
-                        )
-                        .clicked()
-                        {
-                            self.extension_status = None;
-                            self.shell.extension_dialog = true;
-                        }
-                    });
+                    let avail_right = ui.available_width();
+                    let ext_label = if avail_right >= 165.0 {
+                        "Chrome Extension"
+                    } else if avail_right >= 115.0 {
+                        "Extension"
+                    } else {
+                        "Ext"
+                    };
+                    if avail_right >= 72.0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let resp = header_pill_button_tinted(
+                                ui,
+                                p,
+                                "chrome",
+                                p.accent_cyan,
+                                ext_label,
+                                32.0,
+                            );
+                            if ext_label != "Chrome Extension" {
+                                resp.clone().on_hover_text("Chrome Extension");
+                            }
+                            if resp.clicked() {
+                                self.extension_status = None;
+                                self.shell.extension_dialog = true;
+                            }
+                        });
+                    }
                 });
             });
     }
@@ -1239,6 +1256,7 @@ impl HyperFetchApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .default_width(500.0)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(dialog_center)
                 .show(ui.ctx(), |ui| {
@@ -1292,6 +1310,7 @@ impl HyperFetchApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
+                .default_width(540.0)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ui.ctx().content_rect().center())
                 .show(ui.ctx(), |ui| {
@@ -1333,7 +1352,7 @@ impl HyperFetchApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(340.0)
+                .default_width(380.0)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ui.ctx().content_rect().center())
                 .show(ui.ctx(), |ui| {
@@ -1411,7 +1430,7 @@ impl HyperFetchApp {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(490.0)
+                .default_width(520.0)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .default_pos(ui.ctx().content_rect().center())
                 .show(ui.ctx(), |ui| {
@@ -1688,10 +1707,14 @@ impl HyperFetchApp {
         let valid_caps: HashSet<u64> = self.pending_captures.iter().map(|c| c.id).collect();
         guard.captures.retain(|id, _| valid_caps.contains(id));
         guard.capture_centers.retain(|id, _| valid_caps.contains(id));
+        guard.centered_capture_ids.retain(|id| valid_caps.contains(id));
         let active_set: HashSet<&str> = active_ids.iter().map(String::as_str).collect();
         guard
             .task_centers
             .retain(|id, _| active_set.contains(id.as_str()));
+        guard
+            .centered_task_keys
+            .retain(|(_, id)| active_set.contains(id.as_str()));
         for entry in &self.pending_captures {
             guard
                 .captures
@@ -1726,7 +1749,7 @@ impl HyperFetchApp {
 
         // 1. Popup konfirmasi capture "New Download" (native OS window standalone).
         for cap_id in self.pending_captures.iter().map(|c| c.id).collect::<Vec<_>>() {
-            let cap_size = [560.0, 345.0];
+            let cap_size = [560.0, 336.0];
             let initial_pos = *self.capture_positions.entry(cap_id).or_insert_with(|| {
                 let work = monitor_work_area_points(&ctx, self.shell.ui.dashboard_visible(), None);
                 centered_popup_position(work, cap_size, None)
@@ -1735,19 +1758,32 @@ impl HyperFetchApp {
             let builder = egui::ViewportBuilder::default()
                 .with_title("New Download - Hyperfetch")
                 .with_inner_size(cap_size)
+                .with_min_inner_size(cap_size)
+                .with_max_inner_size(cap_size)
                 .with_resizable(false)
                 .with_position(initial_pos)
                 .with_icon(self.child_window_icon.clone());
             let bridge = self.popup_bridge.clone();
             ctx.show_viewport_deferred(vp_id, builder, move |ui, _class| {
-                if let Some(rect) = ui
-                    .ctx()
+                let ctx = ui.ctx().clone();
+                enforce_child_viewport_size(&ctx, &bridge, vp_id, cap_size, false);
+                if let Some(mon_sz) = ctx.input(|i| i.viewport().monitor_size) {
+                    if mon_sz.x > 0.0 && mon_sz.y > 0.0 {
+                        let mut guard = bridge.lock().unwrap();
+                        if guard.centered_capture_ids.insert(cap_id) {
+                            drop(guard);
+                            let work = monitor_work_area_points(&ctx, true, None);
+                            let target = centered_popup_position(work, cap_size, None);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
+                        }
+                    }
+                }
+                if let Some(rect) = ctx
                     .input(|i| i.viewport().outer_rect)
                     .filter(|r| r.width() >= 200.0 && r.height() >= 120.0)
                 {
                     bridge.lock().unwrap().capture_centers.insert(cap_id, rect.center());
                 }
-                let ctx = ui.ctx().clone();
                 theme::apply_egui_visuals(&ctx);
                 let p = *theme::palette();
                 if ctx.input(|i| i.viewport().close_requested()) {
@@ -1810,10 +1846,22 @@ impl HyperFetchApp {
                 continue;
             }
             let title = task_window::window_title(&popup_snap, &item);
-            let (vp_tag, size, min_size, resizable) = if popup_snap.completed_view {
-                ("hyperfetch_task_done", [600.0, 280.0], [540.0, 250.0], false)
+            let (vp_tag, size, min_size, max_size, resizable) = if popup_snap.completed_view {
+                (
+                    "hyperfetch_task_done",
+                    [600.0, 265.0],
+                    [600.0, 265.0],
+                    Some([600.0, 265.0]),
+                    false,
+                )
             } else {
-                ("hyperfetch_task_prog", [680.0, 540.0], [560.0, 380.0], true)
+                (
+                    "hyperfetch_task_prog",
+                    [660.0, 470.0],
+                    [560.0, 380.0],
+                    None,
+                    true,
+                )
             };
             self.task_positions
                 .retain(|(tag, k), _| k != &id || *tag == vp_tag);
@@ -1829,21 +1877,43 @@ impl HyperFetchApp {
                             .get(&id)
                             .copied()
                     });
+                    if anchor.is_some() {
+                        self.popup_bridge
+                            .lock()
+                            .unwrap()
+                            .centered_task_keys
+                            .insert((vp_tag, id.clone()));
+                    }
                     let work = monitor_work_area_points(&ctx, self.shell.ui.dashboard_visible(), anchor);
                     centered_popup_position(work, size, anchor)
                 });
             let vp_id = egui::ViewportId::from_hash_of((vp_tag, id.as_str()));
-            let builder = egui::ViewportBuilder::default()
+            let mut builder = egui::ViewportBuilder::default()
                 .with_title(title)
                 .with_inner_size(size)
                 .with_min_inner_size(min_size)
                 .with_resizable(resizable)
                 .with_position(initial_pos)
                 .with_icon(self.child_window_icon.clone());
+            if let Some(max_sz) = max_size {
+                builder = builder.with_max_inner_size(max_sz);
+            }
             let bridge = self.popup_bridge.clone();
             let item_id = id.clone();
             ctx.show_viewport_deferred(vp_id, builder, move |ui, _class| {
                 let ctx = ui.ctx().clone();
+                enforce_child_viewport_size(&ctx, &bridge, vp_id, size, resizable);
+                if let Some(mon_sz) = ctx.input(|i| i.viewport().monitor_size) {
+                    if mon_sz.x > 0.0 && mon_sz.y > 0.0 {
+                        let mut guard = bridge.lock().unwrap();
+                        if guard.centered_task_keys.insert((vp_tag, item_id.clone())) {
+                            drop(guard);
+                            let work = monitor_work_area_points(&ctx, true, None);
+                            let target = centered_popup_position(work, size, None);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
+                        }
+                    }
+                }
                 if let Some(rect) = ctx
                     .input(|i| i.viewport().outer_rect)
                     .filter(|r| r.width() >= 200.0 && r.height() >= 120.0)
@@ -1949,6 +2019,32 @@ impl HyperFetchApp {
                     ctx.request_repaint_after(Duration::from_millis(250));
                 }
             });
+        }
+    }
+}
+
+/// Pastikan child OS viewport (New Download / Progress / Completed) memakai ukuran `target_size`
+/// pada frame awal setelah mapping (mengatasi WM/XWayland yang mewarisi ukuran root window).
+fn enforce_child_viewport_size(
+    ctx: &egui::Context,
+    bridge: &Arc<Mutex<PopupBridge>>,
+    vp_id: egui::ViewportId,
+    target_size: [f32; 2],
+    resizable: bool,
+) {
+    let mut guard = bridge.lock().unwrap();
+    let count = guard.sized_viewports.entry(vp_id).or_insert(0);
+    if !resizable || *count < 5 {
+        *count = count.saturating_add(1);
+        drop(guard);
+        let mismatch = ctx.input(|i| i.viewport().inner_rect).is_some_and(|r| {
+            (r.width() - target_size[0]).abs() > 2.0 || (r.height() - target_size[1]).abs() > 2.0
+        });
+        if mismatch {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                target_size[0],
+                target_size[1],
+            )));
         }
     }
 }

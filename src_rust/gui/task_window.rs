@@ -992,10 +992,11 @@ fn draw_segment_table(ui: &mut egui::Ui, item: &DownloadItem) {
             return;
         }
 
-        let scroll_h = ui.available_height().max(90.0);
+        let scroll_h = ui.available_height().max(110.0);
         egui::ScrollArea::vertical()
             .id_salt(("segment_rows", &item.id))
             .max_height(scroll_h)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;

@@ -2,7 +2,7 @@ mod servers;
 
 #[test]
 fn crate_exposes_version() {
-    assert_eq!(hyperfetch::VERSION, "1.3.0");
+    assert_eq!(hyperfetch::VERSION, "1.3.3");
 }
 
 /// Stub pembatalan: `watch::Receiver<bool>` (tanpa `tokio-util`). Dipanggil dari modul

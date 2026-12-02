@@ -45,9 +45,11 @@ fn run_gui_wizard(mode: WizardMode) -> i32 {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_inner_size([WIZARD_SIZE.0, WIZARD_SIZE.1])
+            .with_min_inner_size([WIZARD_SIZE.0, WIZARD_SIZE.1])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(Arc::new(app_icon)),
+        centered: true,
         wgpu_options: platform::safe_wgpu_configuration(),
         ..Default::default()
     };
