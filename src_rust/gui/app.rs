@@ -284,6 +284,7 @@ enum PopupCommand {
     CloseTask(String),
     SetPartInfo(String, bool),
     ShowDetails(String),
+    OpenRefreshUrl(String),
     ConfirmCapture {
         capture_id: u64,
         form: Box<dialogs::CaptureConfirmForm>,
@@ -324,8 +325,28 @@ pub struct HyperFetchApp {
     options_ask_capture: bool,
     /// Item yang window progress-nya dibuka (double-click baris / capture / menu).
     open_windows: HashSet<String>,
-    /// Penerima request konfirmasi capture dari Chrome / bridge.
-    capture_rx: tokio_mpsc::UnboundedReceiver<CaptureRequest>,
+    /// Penerima request konfirmasi capture berkapasitas terbatas (anti queue-flood).
+    capture_rx: tokio_mpsc::Receiver<CaptureRequest>,
+    /// Penerima URL dari monitor clipboard opsional.
+    clipboard_rx: Option<tokio_mpsc::Receiver<String>>,
+    /// Penerima sinyal aksi post-queue (`Lock`/`Sleep`/`Shutdown`).
+    post_queue_rx: tokio_mpsc::Receiver<String>,
+    /// Penerima hasil resolusi share multi-file asinkron.
+    resolve_rx: tokio_mpsc::Receiver<(crate::resolvers::ResolveResult, i32, bool, Option<PathBuf>)>,
+    resolve_tx: tokio_mpsc::Sender<(crate::resolvers::ResolveResult, i32, bool, Option<PathBuf>)>,
+    /// Dialog tambahan v1.4.0.
+    batch_form: Option<dialogs::BatchUrlForm>,
+    refresh_form: Option<dialogs::RefreshUrlForm>,
+    properties_form: Option<dialogs::PropertiesForm>,
+    delete_confirm: Option<dialogs::DeleteConfirmState>,
+    multi_file_picker: Option<dialogs::MultiFilePickerForm>,
+    multi_picker_start_now: bool,
+    multi_picker_save_dir: Option<PathBuf>,
+    countdown_dialog: Option<dialogs::CountdownDialogState>,
+    pending_update: Arc<Mutex<Option<crate::updater::UpdateInfo>>>,
+    update_check_status: Arc<Mutex<Option<String>>>,
+    taskbar: crate::taskbar::TaskbarProgress,
+    window_hwnd_raw: isize,
     /// ID item yang sudah pernah dilihat (mencegah popup terbuka ulang untuk antrean lama).
     known_ids: HashSet<String>,
     /// Status terakhir per item untuk mendeteksi transisi -> `Completed`.
@@ -393,8 +414,11 @@ impl HyperFetchApp {
         let add_form = dialogs::AddUrlForm::from_config(&config);
         let options_form = dialogs::options_from_config(&config);
         let options_ask_capture = config.ask_before_capture;
-        let (cap_tx, capture_rx) = tokio_mpsc::unbounded_channel();
-        manager.set_capture_prompt(cap_tx, config.ask_before_capture);
+        let (cap_tx, capture_rx) = tokio_mpsc::channel(32);
+        manager.set_capture_prompt_bounded(cap_tx, config.ask_before_capture);
+        let (pq_tx, post_queue_rx) = tokio_mpsc::channel(8);
+        manager.set_post_queue_notifier(pq_tx);
+        let (resolve_tx, resolve_rx) = tokio_mpsc::channel(8);
         let initial_items = manager.items();
         let known_ids = initial_items.iter().map(|i| i.id.clone()).collect();
         let last_statuses = initial_items
@@ -424,6 +448,22 @@ impl HyperFetchApp {
             options_ask_capture,
             open_windows: HashSet::new(),
             capture_rx,
+            clipboard_rx: None,
+            post_queue_rx,
+            resolve_rx,
+            resolve_tx,
+            batch_form: None,
+            refresh_form: None,
+            properties_form: None,
+            delete_confirm: None,
+            multi_file_picker: None,
+            multi_picker_start_now: true,
+            multi_picker_save_dir: None,
+            countdown_dialog: None,
+            pending_update: Arc::new(Mutex::new(None)),
+            update_check_status: Arc::new(Mutex::new(None)),
+            taskbar: crate::taskbar::TaskbarProgress::new(),
+            window_hwnd_raw: 0,
             known_ids,
             last_statuses,
             pending_captures: Vec::new(),
@@ -459,6 +499,47 @@ impl HyperFetchApp {
         self.capture_items = Some(items);
         self.capture_selected = selected_row;
         self
+    }
+
+    /// Hubungkan penerima URL dari monitor clipboard opsional.
+    pub fn set_clipboard_receiver(&mut self, rx: tokio_mpsc::Receiver<String>) {
+        self.clipboard_rx = Some(rx);
+    }
+
+    /// Set handle OS jendela utama (untuk progress taskbar `ITaskbarList3`).
+    pub fn set_window_hwnd_raw(&mut self, hwnd_raw: isize) {
+        self.window_hwnd_raw = hwnd_raw;
+    }
+
+    /// Cek rilis terbaru GitHub secara asinkron (non-blocking).
+    pub fn trigger_update_check(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let out_info = self.pending_update.clone();
+        let out_status = self.update_check_status.clone();
+        handle.spawn(async move {
+            let client = crate::engine::http::build_client();
+            match crate::updater::check_latest_release(
+                &client,
+                crate::updater::DEFAULT_GITHUB_RELEASES_API,
+                crate::models::AppConstants::VERSION,
+            )
+            .await
+            {
+                Ok(Some(info)) => {
+                    *out_status.lock().unwrap() =
+                        Some(format!("Update available: v{}", info.latest_version));
+                    *out_info.lock().unwrap() = Some(info);
+                }
+                Ok(None) => {
+                    *out_status.lock().unwrap() = Some("Hyperfetch is up to date.".to_string());
+                }
+                Err(e) => {
+                    *out_status.lock().unwrap() = Some(format!("Update check skipped: {e}"));
+                }
+            }
+        });
     }
 
     /// State murni (dipakai test / biner untuk memeriksa `--tray`).
@@ -531,6 +612,53 @@ impl HyperFetchApp {
             });
             self.popup_wake_pending = true;
         }
+        if let Some(ref mut rx) = self.clipboard_rx {
+            while let Ok(url) = rx.try_recv() {
+                if !self.shell.add_url_dialog {
+                    self.add_form = dialogs::AddUrlForm::from_config(&self.config);
+                    self.add_form.url = url;
+                    self.shell.add_url_dialog = true;
+                    self.popup_wake_pending = true;
+                }
+            }
+        }
+        while let Ok(act) = self.post_queue_rx.try_recv() {
+            self.countdown_dialog = Some(dialogs::CountdownDialogState {
+                countdown: crate::postprocess::PostQueueCountdown::new(act, 30),
+            });
+            self.popup_wake_pending = true;
+        }
+        while let Ok((res, conns, start_now, save_dir)) = self.resolve_rx.try_recv() {
+            if res.files.len() > 1 {
+                self.multi_file_picker = Some(dialogs::MultiFilePickerForm::new(
+                    &res.provider,
+                    &res.title,
+                    &res.source_url,
+                    res.files,
+                    conns,
+                ));
+                self.multi_picker_start_now = start_now;
+                self.multi_picker_save_dir = save_dir;
+                self.popup_wake_pending = true;
+            } else if let Some(f) = res.files.into_iter().next() {
+                let mut req = CaptureRequest {
+                    url: f.direct_url,
+                    file_name: Some(f.name),
+                    hash: f.expected_hash,
+                    headers: f.headers,
+                    source_share_url: Some(res.source_url),
+                    share_item_name: None,
+                    ..Default::default()
+                };
+                req.share_item_name = req.file_name.clone();
+                if let Ok(new_id) =
+                    self.manager
+                        .enqueue_configured(req, save_dir, Some(conns), start_now)
+                {
+                    self.known_ids.insert(new_id);
+                }
+            }
+        }
     }
 
     /// Refresh snapshot queue + hitungan footer + tooltip tray (timer 400 ms).
@@ -569,6 +697,11 @@ impl HyperFetchApp {
             }
             self.open_windows
                 .retain(|id| items.iter().any(|it| &it.id == id));
+            self.shell.ui.prune_missing_ids();
+            let valid: HashSet<&str> = items.iter().map(|it| it.id.as_str()).collect();
+            self.known_ids.retain(|id| valid.contains(id.as_str()));
+            self.last_statuses
+                .retain(|id, _| valid.contains(id.as_str()));
         }
 
         if let Some(row) = self.capture_selected {
@@ -581,6 +714,10 @@ impl HyperFetchApp {
             .filter(|it| is_running(it))
             .map(|it| it.speed_bps)
             .sum();
+
+        let (tb_state, tb_done, tb_total) = crate::taskbar::aggregate_taskbar_progress(&items);
+        self.taskbar
+            .update_raw_hwnd(self.window_hwnd_raw, tb_state, tb_done, tb_total);
 
         let tip = tooltip_text_detailed(
             "Hyperfetch",
@@ -708,6 +845,7 @@ impl HyperFetchApp {
         self.ensure_header_emblem(ui.ctx());
         if self.capture_items.is_none() {
             self.process_popup_commands();
+            self.handle_shortcuts_and_drops(ui.ctx());
         }
         self.draw_header(ui, p);
         self.draw_rail(ui, p);
@@ -718,6 +856,64 @@ impl HyperFetchApp {
         if self.capture_items.is_none() {
             self.draw_task_windows(ui);
         }
+    }
+
+    fn handle_shortcuts_and_drops(&mut self, ctx: &egui::Context) {
+        let (ctrl_a, del_key, dropped_files) = ctx.input(|i| {
+            (
+                (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::Delete),
+                i.raw.dropped_files.clone(),
+            )
+        });
+        if !ctx.egui_wants_keyboard_input() {
+            if ctrl_a {
+                self.shell.ui.select_all_visible();
+            }
+            if del_key {
+                self.open_delete_dialog_for_selection();
+            }
+        }
+        if !dropped_files.is_empty() {
+            let mut batch = dialogs::BatchUrlForm::from_config(&self.config);
+            let mut loaded_any = false;
+            for f in dropped_files {
+                if batch.load_file_contents(f.path()).is_ok() {
+                    loaded_any = true;
+                }
+            }
+            if loaded_any {
+                self.batch_form = Some(batch);
+            }
+        }
+    }
+
+    fn open_delete_dialog_for_selection(&mut self) {
+        let mut ids: Vec<String> = self.shell.ui.selected_ids.iter().cloned().collect();
+        if ids.is_empty() {
+            if let Some(id) = self.selected_id() {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let summary_name = if ids.len() == 1 {
+            self.shell
+                .ui
+                .items
+                .iter()
+                .find(|it| it.id == ids[0])
+                .map(|it| it.file_name.clone())
+                .unwrap_or_else(|| ids[0].clone())
+        } else {
+            format!("{} items", ids.len())
+        };
+        self.delete_confirm = Some(dialogs::DeleteConfirmState {
+            item_ids: ids,
+            summary_name,
+            delete_files: false,
+        });
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
@@ -853,19 +1049,31 @@ impl HyperFetchApp {
     }
 
     fn start_queue_or_resume(&mut self) {
-        match self.selected_id() {
-            Some(id) => {
+        self.manager.resume_queue();
+        let ids: Vec<String> = self.shell.ui.selected_ids.iter().cloned().collect();
+        if ids.is_empty() {
+            if let Some(id) = self.selected_id() {
                 self.manager.action(&id, "resume");
-            }
-            None => {
+            } else {
                 self.manager.action("", "startall");
+            }
+        } else {
+            for id in ids {
+                self.manager.action(&id, "resume");
             }
         }
     }
 
     fn pause_selected(&mut self) {
-        if let Some(id) = self.selected_id() {
-            self.manager.action(&id, "pause");
+        let ids: Vec<String> = self.shell.ui.selected_ids.iter().cloned().collect();
+        if ids.is_empty() {
+            if let Some(id) = self.selected_id() {
+                self.manager.action(&id, "pause");
+            }
+        } else {
+            for id in ids {
+                self.manager.action(&id, "pause");
+            }
         }
     }
 
@@ -1078,10 +1286,34 @@ impl HyperFetchApp {
                     {
                         self.toolbar_action("Open Folder");
                     }
+                    if widgets::icon_toolbar_button(ui, p, "Batch", "list", Some(p.accent_purple), true)
+                        .clicked()
+                    {
+                        self.batch_form = Some(dialogs::BatchUrlForm::from_config(&self.config));
+                    }
                     if widgets::icon_toolbar_button(ui, p, "Settings", "settings", None, true)
                         .clicked()
                     {
                         self.toolbar_action("Settings");
+                    }
+
+                    let update_info = self.pending_update.lock().unwrap().clone();
+                    if let Some(info) = update_info {
+                        if widgets::icon_toolbar_button(
+                            ui,
+                            p,
+                            &format!("v{}", info.latest_version),
+                            "info",
+                            Some(p.accent_success),
+                            true,
+                        )
+                        .on_hover_text(format!("Click to open release: {}", info.release_url))
+                        .clicked()
+                        {
+                            crate::app::manager::open_in_file_manager(std::path::Path::new(
+                                &info.release_url,
+                            ));
+                        }
                     }
 
                     let avail_right = ui.available_width();
@@ -1124,13 +1356,9 @@ impl HyperFetchApp {
             "Start Queue" => self.start_queue_or_resume(),
             "Stop Queue" => self.pause_selected(),
             "Stop All" => {
-                self.manager.action("", "pauseall");
+                self.manager.pause_queue();
             }
-            "Remove" => {
-                if let Some(id) = self.selected_id() {
-                    self.manager.action(&id, "delete");
-                }
-            }
+            "Remove" => self.open_delete_dialog_for_selection(),
             "Open Folder" => {
                 if let Some(id) = self.selected_id() {
                     self.manager.action(&id, "openfolder");
@@ -1234,7 +1462,8 @@ impl HyperFetchApp {
             )
             .show(ui, |ui| {
                 let items = self.shell.ui.items.clone();
-                let event = table::draw_table(ui, p, &mut self.shell.ui, &items);
+                let (event, ctx_action) =
+                    table::draw_table_interactive(ui, p, &mut self.shell.ui, &items);
                 if event == Some(RowEvent::Activated) {
                     if let Some(idx) = self.shell.ui.selected_row() {
                         if let Some(item) = self.shell.ui.items.get(idx).cloned() {
@@ -1244,7 +1473,58 @@ impl HyperFetchApp {
                         }
                     }
                 }
+                if let Some(act) = ctx_action {
+                    match act {
+                        table::TableContextAction::ResumeSelected => self.start_queue_or_resume(),
+                        table::TableContextAction::PauseSelected => self.pause_selected(),
+                        table::TableContextAction::RefreshUrl(id) => {
+                            self.open_refresh_dialog(&id);
+                        }
+                        table::TableContextAction::Properties(id) => {
+                            if let Some(it) = self.shell.ui.items.iter().find(|it| it.id == id) {
+                                self.properties_form = Some(dialogs::PropertiesForm::from_item(it));
+                            }
+                        }
+                        table::TableContextAction::CopySha256(sha) => {
+                            ui.ctx().copy_text(sha);
+                        }
+                        table::TableContextAction::OpenFile(path)
+                        | table::TableContextAction::OpenFolder(path) => {
+                            if !path.is_empty() {
+                                crate::app::manager::open_in_file_manager(std::path::Path::new(
+                                    &path,
+                                ));
+                            }
+                        }
+                        table::TableContextAction::DeleteSelected => {
+                            self.open_delete_dialog_for_selection();
+                        }
+                    }
+                }
             });
+    }
+
+    fn open_refresh_dialog(&mut self, id: &str) {
+        if let Some(it) = self.shell.ui.items.iter().find(|it| it.id == id) {
+            self.refresh_form = Some(dialogs::RefreshUrlForm {
+                item_id: it.id.clone(),
+                file_name: it.file_name.clone(),
+                downloaded_bytes: it.downloaded_bytes,
+                new_url: it.url.clone(),
+                new_referer: it
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default(),
+                new_cookies: it
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default(),
+            });
+        }
     }
 
     fn draw_dialogs(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
@@ -1277,12 +1557,44 @@ impl HyperFetchApp {
                             url: result.url,
                             file_name: result.file_name,
                             referer: result.referer,
+                            hash: result.expected_hash,
+                            priority: result.priority,
+                            speed_limit_kbps: result.speed_limit_kbps,
                             ..Default::default()
                         };
-                        if let Ok(new_id) = self.manager.enqueue_configured(
+                        let reg = crate::resolvers::ResolverRegistry::default_registry();
+                        if reg.can_resolve(&req.url)
+                            && tokio::runtime::Handle::try_current().is_ok()
+                        {
+                            let url = req.url.clone();
+                            let tx = self.resolve_tx.clone();
+                            let cfg = self.config.clone();
+                            let app_dir = self.manager.base_dir().to_path_buf();
+                            let conns = result.connections;
+                            let handle = tokio::runtime::Handle::current();
+                            handle.spawn(async move {
+                                let (client, _proxy_bridge) =
+                                    crate::engine::http::build_client_with_proxy(
+                                        cfg.proxy_url.as_deref(),
+                                        cfg.use_system_proxy,
+                                    )
+                                    .await
+                                    .unwrap_or_else(|_| (crate::engine::http::build_client(), None));
+                                let mut rctx = crate::resolvers::ResolveContext::new(client, app_dir);
+                                rctx.gofile_token = cfg.gofile_token.clone();
+                                if let Some(salt) = cfg.gofile_wt_salt.as_deref() {
+                                    rctx.gofile_wt_salt = salt.to_string();
+                                }
+                                if let Ok(res) = reg.resolve(&url, &rctx).await {
+                                    let _ = tx.send((res, conns, start_now, save_dir)).await;
+                                }
+                            });
+                        } else if let Ok(new_id) = self.manager.enqueue_with_options(
                             req,
                             save_dir,
                             Some(result.connections),
+                            result.priority,
+                            result.speed_limit_kbps,
                             start_now,
                         ) {
                             self.known_ids.insert(new_id.clone());
@@ -1325,8 +1637,8 @@ impl HyperFetchApp {
                 dialogs::OptionsAction::Save => {
                     let mut cfg = dialogs::config_from_options(&self.config, &self.options_form);
                     cfg.ask_before_capture = self.options_ask_capture;
-                    self.config = cfg;
-                    self.manager.set_ask_before_capture(self.options_ask_capture);
+                    self.config = cfg.clone();
+                    self.manager.update_config(cfg);
                     self.shell.speed_limit_kbps = self.config.speed_limit_kbps.max(0) as u32;
                     GlobalSpeedLimiter::set_limit_kbps(self.config.speed_limit_kbps);
                     self.persist_config();
@@ -1339,6 +1651,242 @@ impl HyperFetchApp {
                     if !open {
                         self.shell.options_dialog = false;
                     }
+                }
+            }
+        }
+
+        if let Some(mut form) = self.batch_form.take() {
+            let mut open = true;
+            let mut action = dialogs::BatchUrlAction::None;
+            egui::Window::new("Batch Add URLs")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(540.0)
+                .show(ui.ctx(), |ui| {
+                    action = dialogs::draw_batch_url(ui, p, &mut form);
+                });
+            match action {
+                dialogs::BatchUrlAction::Submit => {
+                    let urls = crate::batch::parse_txt_urls(
+                        &form.raw_input,
+                        crate::batch::MAX_BATCH_URLS,
+                    );
+                    let reqs: Vec<CaptureRequest> = urls
+                        .into_iter()
+                        .map(|u| CaptureRequest {
+                            url: u,
+                            referer: if form.referer.trim().is_empty() {
+                                None
+                            } else {
+                                Some(form.referer.trim().to_string())
+                            },
+                            ..Default::default()
+                        })
+                        .collect();
+                    let folder = form.folder.trim();
+                    let save_dir =
+                        if !folder.is_empty() && folder != self.config.base_download_dir.trim() {
+                            Some(PathBuf::from(folder))
+                        } else {
+                            None
+                        };
+                    let (ids, _) = self.manager.enqueue_batch(
+                        reqs,
+                        save_dir,
+                        Some(dialogs::clamp_connections(form.connections)),
+                        form.start_immediately,
+                    );
+                    for id in ids {
+                        self.known_ids.insert(id);
+                    }
+                    self.refresh();
+                }
+                dialogs::BatchUrlAction::Cancel => {}
+                dialogs::BatchUrlAction::None if open => {
+                    self.batch_form = Some(form);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(mut form) = self.refresh_form.take() {
+            let mut open = true;
+            let mut action = dialogs::RefreshUrlAction::None;
+            egui::Window::new("Refresh Download Address")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(500.0)
+                .show(ui.ctx(), |ui| {
+                    action = dialogs::draw_refresh_url(ui, p, &mut form);
+                });
+            match action {
+                dialogs::RefreshUrlAction::ApplyAndResume => {
+                    let ref_opt = if form.new_referer.trim().is_empty() {
+                        None
+                    } else {
+                        Some(form.new_referer.trim())
+                    };
+                    let ck_opt = if form.new_cookies.trim().is_empty() {
+                        None
+                    } else {
+                        Some(form.new_cookies.trim())
+                    };
+                    let _ = self.manager.refresh_item_url(
+                        &form.item_id,
+                        &form.new_url,
+                        ref_opt,
+                        ck_opt,
+                        true,
+                    );
+                    self.refresh();
+                }
+                dialogs::RefreshUrlAction::Cancel => {}
+                dialogs::RefreshUrlAction::None if open => {
+                    self.refresh_form = Some(form);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(mut form) = self.properties_form.take() {
+            let mut open = true;
+            let mut action = dialogs::PropertiesAction::None;
+            egui::Window::new("Download Properties")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(500.0)
+                .show(ui.ctx(), |ui| {
+                    action = dialogs::draw_properties(ui, p, &mut form);
+                });
+            match action {
+                dialogs::PropertiesAction::Save => {
+                    let _ = self.manager.set_item_priority(&form.item_id, form.priority);
+                    let _ = self
+                        .manager
+                        .set_item_speed_limit(&form.item_id, form.speed_limit_kbps);
+                    let h = if form.expected_hash.trim().is_empty() {
+                        None
+                    } else {
+                        Some(form.expected_hash.trim())
+                    };
+                    let _ = self.manager.set_item_expected_hash(&form.item_id, h);
+                    self.refresh();
+                }
+                dialogs::PropertiesAction::Close => {}
+                dialogs::PropertiesAction::None if open => {
+                    self.properties_form = Some(form);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(mut st) = self.delete_confirm.take() {
+            let mut open = true;
+            let mut choice = dialogs::DeleteChoice::None;
+            egui::Window::new("Confirm Remove")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(440.0)
+                .show(ui.ctx(), |ui| {
+                    choice = dialogs::draw_delete_confirm(ui, p, &mut st);
+                });
+            match choice {
+                dialogs::DeleteChoice::ListOnly => {
+                    self.manager.delete_items(&st.item_ids, false);
+                    self.shell.ui.clear_selection();
+                    self.refresh();
+                }
+                dialogs::DeleteChoice::ListAndFiles => {
+                    self.manager.delete_items(&st.item_ids, true);
+                    self.shell.ui.clear_selection();
+                    self.refresh();
+                }
+                dialogs::DeleteChoice::Cancel => {}
+                dialogs::DeleteChoice::None if open => {
+                    self.delete_confirm = Some(st);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(mut form) = self.multi_file_picker.take() {
+            let mut open = true;
+            let mut action = dialogs::MultiFilePickerAction::None;
+            egui::Window::new("Select Files to Download")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(520.0)
+                .show(ui.ctx(), |ui| {
+                    action = dialogs::draw_multi_file_picker(ui, p, &mut form);
+                });
+            match action {
+                dialogs::MultiFilePickerAction::DownloadSelected => {
+                    let reqs: Vec<CaptureRequest> = form
+                        .files
+                        .into_iter()
+                        .filter_map(|(f, sel)| {
+                            if !sel {
+                                return None;
+                            }
+                            Some(CaptureRequest {
+                                url: f.direct_url,
+                                share_item_name: Some(f.name.clone()),
+                                file_name: Some(f.name),
+                                hash: f.expected_hash,
+                                headers: f.headers,
+                                source_share_url: Some(form.source_url.clone()),
+                                ..Default::default()
+                            })
+                        })
+                        .collect();
+                    let (ids, _) = self.manager.enqueue_batch(
+                        reqs,
+                        self.multi_picker_save_dir.clone(),
+                        Some(dialogs::clamp_connections(form.connections)),
+                        self.multi_picker_start_now,
+                    );
+                    for id in ids {
+                        self.known_ids.insert(id);
+                    }
+                    self.refresh();
+                }
+                dialogs::MultiFilePickerAction::Cancel => {}
+                dialogs::MultiFilePickerAction::None if open => {
+                    self.multi_file_picker = Some(form);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(mut cd) = self.countdown_dialog.take() {
+            let mut open = true;
+            let mut action = dialogs::CountdownAction::None;
+            if cd.countdown.is_ready() {
+                cd.countdown.executed = true;
+                let _ = crate::postprocess::execute_power_action(&cd.countdown.action);
+            } else {
+                egui::Window::new("Post-Download Action")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(420.0)
+                    .show(ui.ctx(), |ui| {
+                        action = dialogs::draw_post_queue_countdown(ui, p, &mut cd);
+                    });
+                match action {
+                    dialogs::CountdownAction::ExecuteNow => {
+                        let _ = crate::postprocess::execute_power_action(&cd.countdown.action);
+                    }
+                    dialogs::CountdownAction::Cancel => {}
+                    dialogs::CountdownAction::None if open && !cd.countdown.cancelled => {
+                        self.countdown_dialog = Some(cd);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1632,6 +2180,10 @@ impl HyperFetchApp {
                         p.completed_view = false;
                     }
                     self.popup_wake_pending = true;
+                }
+                PopupCommand::OpenRefreshUrl(id) => {
+                    self.open_refresh_dialog(&id);
+                    self.restore_pending = true;
                 }
                 PopupCommand::ConfirmCapture {
                     capture_id,
@@ -2005,6 +2557,12 @@ impl HyperFetchApp {
                         guard
                             .commands
                             .push(PopupCommand::CloseTask(item_id.clone()));
+                        wake_root = true;
+                    }
+                    task_window::TaskWindowAction::RefreshUrl => {
+                        guard
+                            .commands
+                            .push(PopupCommand::OpenRefreshUrl(item_id.clone()));
                         wake_root = true;
                     }
                     task_window::TaskWindowAction::None => {}

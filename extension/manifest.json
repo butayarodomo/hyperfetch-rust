@@ -1,0 +1,70 @@
+{
+  "manifest_version": 3,
+  "name": "Hyperfetch Integration Module",
+  "version": "1.1.0",
+  "description": "Captures browser downloads and hands them to the Hyperfetch multi-segment accelerator.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAo8MbKmW5WnTgjsUlVfkCLg+lAoG9kDE+0tuad2cqf+JlspOGebuUHY8sOHHt8//q9JDjeiEmskpS+iCFThe3YQv1rWWsIHBtWwlXRYiDc7dWkNVsDw/Y1FqoefvUASnfaMqhEM4jHSjdJFdxoaKHnLdNKhpRxT2v1CepiLky2y9VFSaimWCr5pTmle6nskTG9L2YtaRndZefu6dBdZ8upFiAWjGzO0T/cNMmtrwTyr9y7MIujkr1Mkhkmbtg1g88O8yQPwmN/6P4a9u9ycM49cKQmE7jt0VABidFc0pBb1zDPxlaVJ81Z8VpKQ+3DEd3tuvcUXhtNBuyPoqNCqEIawIDAQAB",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "hyperfetch@hyperfetch.app",
+      "strict_min_version": "109.0"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Hyperfetch Integration Module",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "bypass_content.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://gofile.io/*",
+        "https://*.gofile.io/*"
+      ],
+      "js": [
+        "gofile_content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "permissions": [
+    "downloads",
+    "webRequest",
+    "cookies",
+    "contextMenus",
+    "storage",
+    "tabs",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "<all_urls>"
+  ],
+  "minimum_chrome_version": "109.0"
+}

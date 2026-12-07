@@ -20,6 +20,65 @@ use sha2::{Digest, Sha256};
 pub const NATIVE_HOST_NAME: &str = "com.hyperfetch.host";
 /// ID extension tetap `extension/` yang dipaketkan (paritas `FixedExtensionId`).
 pub const FIXED_EXTENSION_ID: &str = "ehccogpojikjgjnghicfgamaikkcnkpo";
+/// Gecko add-on ID untuk Firefox WebExtension (`browser_specific_settings.gecko.id`).
+pub const FIREFOX_EXTENSION_ID: &str = "hyperfetch@hyperfetch.app";
+/// Key registry Windows untuk Firefox NativeMessagingHosts.
+pub const FIREFOX_REG_KEY: &str = r"Software\Mozilla\NativeMessagingHosts\com.hyperfetch.host";
+
+/// Muat daftar ID ekstensi CRX opsional (32 huruf `a`-`p`) dari berkas sistem/instalasi
+/// `crx-extension-id.txt` agar origin ekstensi yang dipaketkan secara lokal ikut di-pin.
+pub fn load_extra_crx_extension_ids() -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("crx-extension-id.txt"));
+        }
+    }
+    #[cfg(not(windows))]
+    candidates.push(std::path::PathBuf::from(
+        "/usr/share/hyperfetch/crx-extension-id.txt",
+    ));
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let id = line.trim();
+            if id.len() == 32 && id.bytes().all(|b| matches!(b, b'a'..=b'p')) {
+                let s = id.to_string();
+                if !ids.contains(&s) {
+                    ids.push(s);
+                }
+            }
+        }
+    }
+    ids
+}
+
+#[cfg(not(windows))]
+fn append_extra_origins_json(manifest: &str, extra_ids: &[String]) -> String {
+    if extra_ids.is_empty() {
+        return manifest.to_string();
+    }
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(manifest) else {
+        return manifest.to_string();
+    };
+    if let Some(arr) = val
+        .get_mut("allowed_origins")
+        .and_then(|v| v.as_array_mut())
+    {
+        for id in extra_ids {
+            let entry = serde_json::Value::String(format!("chrome-extension://{id}/"));
+            if !arr.contains(&entry) {
+                arr.push(entry);
+            }
+        }
+    }
+    serde_json::to_string_pretty(&val)
+        .map(|s| format!("{s}\n"))
+        .unwrap_or_else(|_| manifest.to_string())
+}
 
 /// Root registry tempat key native host didaftarkan.
 ///
@@ -129,6 +188,31 @@ pub fn host_manifest_json(host_exe: &Path, fixed_id: &str, path_id: &str) -> Str
     )
 }
 
+/// Manifest native messaging host untuk Firefox (memakai `allowed_extensions` alih-alih `allowed_origins`).
+pub fn firefox_host_manifest_json(host_exe: &Path, gecko_id: &str) -> String {
+    let raw = host_exe.to_string_lossy();
+    if raw.starts_with('/') {
+        let escaped_exe = serde_json::to_string(raw.as_ref())
+            .unwrap_or_else(|_| format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\"")));
+        return format!(
+            "{{\n  \"name\": \"{name}\",\n  \"description\": \"{desc}\",\n  \"path\": {exe},\n  \"type\": \"stdio\",\n  \"allowed_extensions\": [\n    \"{gecko}\"\n  ]\n}}\n",
+            name = NATIVE_HOST_NAME,
+            desc = "Hyperfetch Native Messaging Host Bridge",
+            exe = escaped_exe,
+            gecko = gecko_id,
+        );
+    }
+    let exe = raw.replace('/', "\\");
+    let escaped_exe = exe.replace('\\', "\\\\");
+    format!(
+        "{{\r\n  \"name\": \"{name}\",\r\n  \"description\": \"{desc}\",\r\n  \"path\": \"{exe}\",\r\n  \"type\": \"stdio\",\r\n  \"allowed_extensions\": [\r\n    \"{gecko}\"\r\n  ]\r\n}}\r\n",
+        name = NATIVE_HOST_NAME,
+        desc = "Hyperfetch Native Messaging Host Bridge",
+        exe = escaped_exe,
+        gecko = gecko_id,
+    )
+}
+
 /// Tulis path manifest ke keempat key native host sebagai nilai **default** (nama kosong).
 ///
 /// Paritas `foreach (rp in regPaths) ... key.SetValue("", msgHostJsonPath)` C#.
@@ -155,6 +239,32 @@ pub fn read_registered_manifest(root: &RegistryRoot, browser: &str) -> Option<St
         .find(|(b, _)| *b == browser)
         .map(|(_, k)| *k)?;
     let key_path = root.key_for(base);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey_with_flags(&key_path, KEY_READ).ok()?;
+    key.get_value::<String, _>("").ok()
+}
+
+/// Windows: daftarkan path manifest `HyperFetchHost.firefox.json` ke HKCU Firefox NativeMessagingHosts.
+#[cfg(windows)]
+pub fn register_firefox_native_host(
+    registry_root: RegistryRoot,
+    manifest_path: &str,
+) -> std::io::Result<()> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key_path = registry_root.key_for(FIREFOX_REG_KEY);
+    let (key, _) = hkcu.create_subkey(&key_path)?;
+    key.set_value("", &manifest_path.to_string())?;
+    Ok(())
+}
+
+/// Pembaca untuk test (Windows): path manifest Firefox yang terdaftar di registry.
+#[cfg(windows)]
+pub fn read_registered_firefox_manifest(root: &RegistryRoot) -> Option<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+    let key_path = root.key_for(FIREFOX_REG_KEY);
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = hkcu.open_subkey_with_flags(&key_path, KEY_READ).ok()?;
     key.get_value::<String, _>("").ok()
@@ -210,6 +320,57 @@ pub fn read_registered_manifest(root: &RegistryRoot, browser: &str) -> Option<St
     }
 }
 
+#[cfg(not(windows))]
+fn linux_firefox_manifest_dir(root: &RegistryRoot) -> std::path::PathBuf {
+    match root {
+        RegistryRoot::Production => dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join(".mozilla/native-messaging-hosts"),
+        RegistryRoot::Test(sub) => std::env::temp_dir()
+            .join("hyperfetch_test_native_hosts")
+            .join(sub)
+            .join("mozilla/native-messaging-hosts"),
+    }
+}
+
+/// Linux: tulis `~/.mozilla/native-messaging-hosts/com.hyperfetch.host.json` untuk Firefox.
+#[cfg(not(windows))]
+pub fn register_firefox_native_host(
+    registry_root: RegistryRoot,
+    manifest_path: &str,
+) -> std::io::Result<()> {
+    let content = std::fs::read(manifest_path)?;
+    let dir = linux_firefox_manifest_dir(&registry_root);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(format!("{NATIVE_HOST_NAME}.json")), &content)?;
+    if matches!(registry_root, RegistryRoot::Production) {
+        if let Some(home) = dirs::home_dir() {
+            let xdg_mozilla = home.join(".config/mozilla");
+            if xdg_mozilla.is_dir() {
+                let xdg_hosts = xdg_mozilla.join("native-messaging-hosts");
+                if std::fs::create_dir_all(&xdg_hosts).is_ok() {
+                    let _ = std::fs::write(
+                        xdg_hosts.join(format!("{NATIVE_HOST_NAME}.json")),
+                        &content,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pembaca untuk test (Linux): path manifest Firefox bila sudah ada di disk.
+#[cfg(not(windows))]
+pub fn read_registered_firefox_manifest(root: &RegistryRoot) -> Option<String> {
+    let path = linux_firefox_manifest_dir(root).join(format!("{NATIVE_HOST_NAME}.json"));
+    if path.is_file() {
+        Some(path.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
 /// Buat folder `extension`, tulis manifest ke `<base_dir>/HyperFetchHost.json`
 /// (UTF-8 **tanpa BOM**, CRLF), daftarkan ke empat key, lalu kembalikan ringkasan
 /// (paritas pesan C# `InstallAndRegisterAll` `ExtensionBridge.cs:717-723`).
@@ -229,9 +390,15 @@ pub fn install_and_register_all(
 
     register_native_host(registry_root.clone(), &manifest_path.to_string_lossy())?;
 
+    let ff_manifest_path = base_dir.join("HyperFetchHost.firefox.json");
+    let ff_manifest = firefox_host_manifest_json(&host_exe, FIREFOX_EXTENSION_ID);
+    std::fs::write(&ff_manifest_path, ff_manifest.as_bytes())?;
+    register_firefox_native_host(registry_root.clone(), &ff_manifest_path.to_string_lossy())?;
+
     let chrome_key = registry_root.key_for(BROWSER_KEYS[0].1);
+    let ff_key = registry_root.key_for(FIREFOX_REG_KEY);
     Ok(format!(
-        "Extension ID: {FIXED_EXTENSION_ID}\r\nUnpacked Folder: {}\r\nNative Host Manifest: {}\r\nRegistry: HKCU\\{chrome_key}",
+        "Extension ID: {FIXED_EXTENSION_ID}\r\nFirefox ID: {FIREFOX_EXTENSION_ID}\r\nUnpacked Folder: {}\r\nNative Host Manifest: {}\r\nRegistry: HKCU\\{chrome_key}\r\nFirefox Registry: HKCU\\{ff_key}",
         ext_dir.display(),
         manifest_path.display(),
     ))
@@ -269,7 +436,9 @@ pub fn install_and_register_all(
         .unwrap_or_else(|| Path::new("/usr/lib/hyperfetch/hf_host").to_path_buf());
 
     let path_id = compute_path_extension_id(&ext_dir);
-    let manifest = host_manifest_json(&host_bin, FIXED_EXTENSION_ID, &path_id);
+    let base_manifest = host_manifest_json(&host_bin, FIXED_EXTENSION_ID, &path_id);
+    let extra_ids = load_extra_crx_extension_ids();
+    let manifest = append_extra_origins_json(&base_manifest, &extra_ids);
 
     let local_manifest = base_dir.join("HyperFetchHost.json");
     let manifest_path = if std::fs::write(&local_manifest, manifest.as_bytes()).is_ok() {
@@ -284,9 +453,22 @@ pub fn install_and_register_all(
 
     register_native_host(registry_root.clone(), &manifest_path.to_string_lossy())?;
 
+    let ff_manifest = firefox_host_manifest_json(&host_bin, FIREFOX_EXTENSION_ID);
+    let ff_local = base_dir.join("HyperFetchHost.firefox.json");
+    let ff_path = if std::fs::write(&ff_local, ff_manifest.as_bytes()).is_ok() {
+        ff_local
+    } else {
+        let app_dir = crate::storage::StorageManager::base_app_dir();
+        std::fs::create_dir_all(&app_dir)?;
+        let fallback = app_dir.join("HyperFetchHost.firefox.json");
+        std::fs::write(&fallback, ff_manifest.as_bytes())?;
+        fallback
+    };
+    register_firefox_native_host(registry_root.clone(), &ff_path.to_string_lossy())?;
+
     let chrome_dir = linux_manifest_dir(&registry_root, LINUX_USER_BROWSER_DIRS[0].1);
     Ok(format!(
-        "Extension ID: {FIXED_EXTENSION_ID}\nUnpacked Folder: {}\nNative Host Binary: {}\nNative Host Manifest: {}\nRegistered Dir: {}",
+        "Extension ID: {FIXED_EXTENSION_ID}\nFirefox ID: {FIREFOX_EXTENSION_ID}\nUnpacked Folder: {}\nNative Host Binary: {}\nNative Host Manifest: {}\nRegistered Dir: {}",
         ext_dir.display(),
         host_bin.display(),
         manifest_path.display(),

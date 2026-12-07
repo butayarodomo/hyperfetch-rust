@@ -448,6 +448,16 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   }
   .seg-cap { font-size: 11.5px; color: var(--text-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .footer-right { font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px; color: var(--text-sec); white-space: nowrap; }
+  .sha-row { font-family: "Cascadia Mono", Consolas, monospace; font-size: 10px; color: var(--text-muted); display: flex; align-items: center; gap: 5px; margin-top: 2px; }
+  .sha-copy { border: 1px solid var(--border); background: var(--bg-elevated); color: var(--text-sec); border-radius: 4px; padding: 1px 5px; font-size: 9.5px; cursor: pointer; }
+  .sha-copy:hover { color: var(--text-main); border-color: var(--accent-cyan); }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.58); display: none; align-items: center; justify-content: center; z-index: 40; }
+  .modal-backdrop.open { display: flex; }
+  .modal-card { width: min(560px, 92vw); background: var(--bg-panel); border: 1px solid var(--border-strong); border-radius: 14px; padding: 16px; box-shadow: 0 22px 54px rgba(0,0,0,0.5); display: flex; flex-direction: column; gap: 10px; }
+  .modal-title { font-size: 14px; font-weight: 700; color: var(--text-main); display: flex; justify-content: space-between; align-items: center; }
+  .modal-textarea { width: 100%; min-height: 140px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-canvas); color: var(--text-main); padding: 10px; font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px; resize: vertical; outline: none; }
+  .modal-textarea:focus { border-color: var(--accent-cyan); }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 </style>
 </head>
 <body>
@@ -526,9 +536,17 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
           <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
           <span>Pause</span>
         </button>
+        <button class="tb-btn" onclick="sendAct('','startall')">
+          <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="5,4 19,12 5,20"/></svg>
+          <span>Start Queue</span>
+        </button>
         <button class="tb-btn" onclick="sendAct('','pauseall')">
           <svg viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
-          <span>Stop All</span>
+          <span>Pause Queue</span>
+        </button>
+        <button class="tb-btn" onclick="openBatchModal()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>
+          <span>Batch</span>
         </button>
         <button class="tb-btn" onclick="actSelected('delete')">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M8 6V4h8v2M6 6v14a1 1 0 001 1h10a1 1 0 001-1V6"/></svg>
@@ -569,7 +587,29 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   </div>
 </div>
 
+<div id="batchModal" class="modal-backdrop" onclick="if(event.target===this)closeBatchModal()">
+  <div class="modal-card">
+    <div class="modal-title">
+      <span>Batch Add URLs (1 per line or pattern [01-10])</span>
+      <button class="row-btn" onclick="closeBatchModal()">Close</button>
+    </div>
+    <textarea id="batchUrlsInput" class="modal-textarea" placeholder="https://example.com/file-[01-05].zip&#10;https://example.com/archive.tar.gz"></textarea>
+    <div class="modal-actions">
+      <button class="row-btn" onclick="closeBatchModal()">Cancel</button>
+      <button class="url-submit" onclick="submitBatchUrls()">Queue Batch</button>
+    </div>
+  </div>
+</div>
+
 <script>
+const AUTH_TOKEN = "__HYPERFETCH_BRIDGE_TOKEN__";
+function apiHeaders(extra) {
+  const h = Object.assign({ 'Content-Type': 'application/json' }, extra || {});
+  if (AUTH_TOKEN && AUTH_TOKEN !== '__HYPERFETCH_BRIDGE_' + 'TOKEN__') {
+    h['X-Hyperfetch-Token'] = AUTH_TOKEN;
+  }
+  return h;
+}
 const CATEGORIES = [
   { name: 'All Downloads', indent: false },
   { name: 'Programs', indent: true },
@@ -633,16 +673,46 @@ async function addDownload() {
   if (!url) return;
   await fetch('/api/downloads', {
     method: 'POST',
-    headers: {'Content-Type':'application/json'},
+    headers: apiHeaders(),
     body: JSON.stringify({ url })
   });
   inp.value = '';
   poll();
 }
+function openBatchModal() {
+  document.getElementById('batchModal').classList.add('open');
+  document.getElementById('batchUrlsInput').focus();
+}
+function closeBatchModal() {
+  document.getElementById('batchModal').classList.remove('open');
+}
+async function submitBatchUrls() {
+  const raw = document.getElementById('batchUrlsInput').value || '';
+  const urls = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (!urls.length) return;
+  await fetch('/api/batch', {
+    method: 'POST',
+    headers: apiHeaders(),
+    body: JSON.stringify({ urls })
+  });
+  document.getElementById('batchUrlsInput').value = '';
+  closeBatchModal();
+  poll();
+}
+async function copyText(txt, btn) {
+  try {
+    await navigator.clipboard.writeText(txt);
+    if (btn) {
+      const old = btn.textContent;
+      btn.textContent = 'Copied';
+      setTimeout(() => { btn.textContent = old; }, 1200);
+    }
+  } catch {}
+}
 async function sendAct(id, action) {
   await fetch('/api/action', {
     method: 'POST',
-    headers: {'Content-Type':'application/json'},
+    headers: apiHeaders(),
     body: JSON.stringify({ id, action })
   });
   poll();
@@ -707,6 +777,7 @@ function renderRows() {
           <div>
             <div class="file-title">${escHtml(it.FileName)}</div>
             <div class="file-sub">${escHtml(it.Category || 'General')}</div>
+            ${done && it.Sha256 ? `<div class="sha-row" onclick="event.stopPropagation()"><span>SHA256: ${escHtml(it.Sha256.slice(0,12))}...</span><button class="sha-copy" onclick="copyText('${escHtml(it.Sha256)}', this)">Copy</button></div>` : ''}
           </div>
         </div>
       </td>
@@ -805,34 +876,82 @@ async function onSpeedChange(sel) {
   lastSpeedLimitKbps = Number(sel.value) || 0;
   await sendAct('global', 'limit:' + sel.value);
 }
+let sseSource = null;
+let sseConnected = false;
+
+function applySnapshot(d) {
+  currentTheme = d.themeMode || currentTheme || 'Dark';
+  document.documentElement.setAttribute('data-theme', currentTheme === 'Light' ? 'light' : 'dark');
+  document.getElementById('btnTheme').textContent = 'Theme: ' + (currentTheme === 'Light' ? 'White' : 'Dark');
+  const selSpeed = document.getElementById('selSpeed');
+  if (typeof d.speedLimitKbps === 'number') {
+    lastSpeedLimitKbps = d.speedLimitKbps;
+    if (selSpeed && document.activeElement !== selSpeed) {
+      syncSpeedSelect(selSpeed, d.speedLimitKbps);
+    }
+  }
+  const list = d.downloads || [];
+  lastDownloads = list;
+  const totalSpeed = list.filter(x => x.Status === 'Downloading' || x.Status === 'Connecting').reduce((a, b) => a + (b.SpeedBps || 0), 0);
+  const queued = list.filter(x => x.Status === 'Queued').length;
+  document.getElementById('hdrStats').textContent = `Active: ${d.activeDownloads || 0} | Queued: ${queued} | Total: ${list.length}`;
+  if (d.port) {
+    document.getElementById('bridgeAddr').textContent = `${sseConnected ? 'Live SSE' : 'Bridge'} 127.0.0.1:${d.port}`;
+  } else {
+    document.getElementById('bridgeAddr').textContent = sseConnected ? 'Live SSE 127.0.0.1' : 'Bridge 127.0.0.1';
+  }
+  if (d.version) document.getElementById('appVersion').textContent = `Version v${d.version}`;
+  document.getElementById('footerSummary').textContent = `≣ ${list.length}   ↓ ${totalSpeed > 1 ? fmtBytes(totalSpeed) + '/s' : '0.00 MB/s'}`;
+  renderSidebar();
+  renderRows();
+  renderFooter();
+}
+
 async function poll() {
   try {
-    const r = await fetch('/api/downloads');
+    const r = await fetch('/api/downloads', { headers: apiHeaders() });
+    if (!r.ok) return;
     const d = await r.json();
-    currentTheme = d.themeMode || 'Dark';
-    document.documentElement.setAttribute('data-theme', currentTheme === 'Light' ? 'light' : 'dark');
-    document.getElementById('btnTheme').textContent = 'Theme: ' + (currentTheme === 'Light' ? 'White' : 'Dark');
-    const selSpeed = document.getElementById('selSpeed');
-    if (typeof d.speedLimitKbps === 'number') {
-      lastSpeedLimitKbps = d.speedLimitKbps;
-      if (selSpeed && document.activeElement !== selSpeed) {
-        syncSpeedSelect(selSpeed, d.speedLimitKbps);
-      }
-    }
-    const list = d.downloads || [];
-    lastDownloads = list;
-    const totalSpeed = list.filter(x => x.Status === 'Downloading' || x.Status === 'Connecting').reduce((a, b) => a + (b.SpeedBps || 0), 0);
-    document.getElementById('hdrStats').textContent = `Active: ${d.activeDownloads || 0} | Queue: ${list.length}`;
-    document.getElementById('bridgeAddr').textContent = `Bridge 127.0.0.1:${d.port}`;
-    document.getElementById('appVersion').textContent = d.version ? `Version v${d.version}` : '';
-    document.getElementById('footerSummary').textContent = `≣ ${list.length}   ↓ ${totalSpeed > 1 ? fmtBytes(totalSpeed) + '/s' : '0.00 MB/s'}`;
-    renderSidebar();
-    renderRows();
-    renderFooter();
+    applySnapshot(d);
   } catch {}
 }
+
+function connectSse() {
+  if (typeof EventSource === 'undefined') return;
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
+  const q = AUTH_TOKEN && AUTH_TOKEN !== '__HYPERFETCH_BRIDGE_' + 'TOKEN__'
+    ? '?token=' + encodeURIComponent(AUTH_TOKEN)
+    : '';
+  try {
+    sseSource = new EventSource('/api/events' + q);
+    sseSource.addEventListener('open', () => { sseConnected = true; });
+    sseSource.addEventListener('status', (ev) => {
+      try {
+        sseConnected = true;
+        applySnapshot(JSON.parse(ev.data));
+      } catch {}
+    });
+    sseSource.addEventListener('error', () => {
+      sseConnected = false;
+    });
+  } catch {
+    sseConnected = false;
+  }
+}
+
+window.addEventListener('beforeunload', () => {
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
+});
+
 renderSidebar();
-setInterval(poll, 600);
+connectSse();
+setInterval(() => { if (!sseConnected) poll(); }, 1200);
 poll();
 </script>
 </body>
@@ -841,4 +960,14 @@ poll();
 /// Akses template dashboard sebagai `&'static str`.
 pub fn dashboard_html() -> &'static str {
     DASHBOARD_HTML
+}
+
+/// Render template dashboard dengan token autentikasi lokal tertanam.
+pub fn dashboard_html_with_token(token: &str) -> String {
+    let safe_token = token
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    DASHBOARD_HTML.replace("__HYPERFETCH_BRIDGE_TOKEN__", &safe_token)
 }

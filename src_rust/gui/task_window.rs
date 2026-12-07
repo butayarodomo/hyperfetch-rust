@@ -23,6 +23,14 @@ use crate::models::{status, DownloadItem};
 use super::viewmodel::{OpenKind, PopupState, UiState};
 use super::{icons, theme, widgets};
 
+/// Label tab header kartu jendela task (hanya `"Info"` — kontrol `"Part Info"` hanya ada sekali di bar bawah).
+pub const HEADER_TABS: &[&str] = &["Info"];
+
+/// Kembalikan label tab header kartu jendela task.
+pub fn header_tabs() -> &'static [&'static str] {
+    HEADER_TABS
+}
+
 /// Kolom tabel segmen `(nama, lebar_px)` persis `DownloadProgressForm.cs:303-307`.
 pub const SEGMENT_COLUMNS: [(&str, f32); 5] = [
     ("#", 42.0),
@@ -204,6 +212,7 @@ pub enum TaskWindowAction {
     OpenFile,
     OpenFolder,
     Close,
+    RefreshUrl,
 }
 
 /// Gambar jendela progress/completed untuk `item` ke `ui` (wrapper kompatibel tanpa return aksi).
@@ -294,6 +303,7 @@ fn draw_progress_body(
         .filter(|s| s.status == status::RECEIVING || s.status == status::CONNECTING)
         .count();
     let total_parts = item.segments.len().max(item.max_connections.max(1) as usize);
+    let mut refresh_requested = false;
 
     // 1. Kartu Info utama.
     egui::Frame::new()
@@ -314,14 +324,7 @@ fn draw_progress_body(
                 .inner_margin(egui::Margin::symmetric(12, 7))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let info_active = !popup.part_info_expanded;
-                        if header_tab_pill(ui, p, "info", "Info", info_active) {
-                            state.popup_for(item).part_info_expanded = false;
-                        }
-                        if header_tab_pill(ui, p, "list", "Part Info", popup.part_info_expanded) {
-                            let st = state.popup_for(item);
-                            st.part_info_expanded = !st.part_info_expanded;
-                        }
+                        let _ = header_tab_pill(ui, p, "info", "Info", true);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let pct_col = if item.status == status::ERROR {
                                 p.accent_danger
@@ -531,6 +534,56 @@ fn draw_progress_body(
                         }
                     });
 
+                    if let Some(exp) = item
+                        .expected_hash
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        meta_row(ui, "Expected:", &mut |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(exp)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(p.text_secondary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(exp);
+                        });
+                    }
+                    if let Some(sha) = item
+                        .sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        meta_row(ui, "SHA-256:", &mut |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(sha)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(p.text_secondary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(sha);
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(sha.to_string());
+                            }
+                        });
+                    }
+
+                    if item.status == status::PAUSED || item.status == status::ERROR {
+                        meta_row(ui, "Address:", &mut |ui| {
+                            if ui.small_button("Refresh Download Address...").clicked() {
+                                refresh_requested = true;
+                            }
+                        });
+                    }
+
                     if let Some(err) = item
                         .error_message
                         .as_deref()
@@ -604,7 +657,10 @@ fn draw_progress_body(
     }
 
     ui.add_space(8.0);
-    let action = draw_action_buttons(ui, state, item, Some(popup), labels);
+    let mut action = draw_action_buttons(ui, state, item, Some(popup), labels);
+    if refresh_requested && action == TaskWindowAction::None {
+        action = TaskWindowAction::RefreshUrl;
+    }
 
     if popup.part_info_expanded {
         ui.add_space(8.0);
@@ -705,6 +761,47 @@ fn draw_completed_body(
                     });
                     kv_row(ui, 78.0, "Server", &loc, p.text_secondary, false);
                     kv_row(ui, 78.0, "Saved to", path, p.text_secondary, false);
+                    if let Some(exp) = item
+                        .expected_hash
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        kv_row(ui, 78.0, "Expected", exp, p.text_muted, false);
+                    }
+                    if let Some(sha) = item
+                        .sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(78.0, 16.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("SHA-256")
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    );
+                                },
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(sha)
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(p.text_secondary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(sha);
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(sha.to_string());
+                            }
+                        });
+                    }
                 });
 
             if !open_file_enabled(item) {

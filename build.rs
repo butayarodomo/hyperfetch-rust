@@ -52,6 +52,7 @@ fn embed_windows_icon() {
     }
 
     println!("cargo:rerun-if-changed={RC_SCRIPT}");
+    println!("cargo:rerun-if-changed=hyperfetch.manifest");
 
     let manifest =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR harus diset"));

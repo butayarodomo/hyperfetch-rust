@@ -22,6 +22,42 @@ pub mod status {
     pub const RECEIVING: &str = "Receiving";
 }
 
+/// Post-queue power action values.
+pub mod post_action {
+    pub const NONE: &str = "None";
+    pub const LOCK: &str = "Lock";
+    pub const SLEEP: &str = "Sleep";
+    pub const SHUTDOWN: &str = "Shutdown";
+}
+
+/// Per-host override rule (wildcard `*.example.com` or exact host).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct HostRule {
+    #[serde(rename = "HostPattern")]
+    pub host_pattern: String,
+    #[serde(rename = "MaxConnections")]
+    pub max_connections: i32,
+    #[serde(rename = "SpeedLimitKbps")]
+    pub speed_limit_kbps: i32,
+    #[serde(rename = "AuthHeader")]
+    pub auth_header: Option<String>,
+    #[serde(rename = "ProxyUrl")]
+    pub proxy_url: Option<String>,
+}
+
+impl Default for HostRule {
+    fn default() -> Self {
+        Self {
+            host_pattern: String::new(),
+            max_connections: 0,
+            speed_limit_kbps: 0,
+            auth_header: None,
+            proxy_url: None,
+        }
+    }
+}
+
 /// Potongan byte yang dikerjakan satu koneksi. Rentang `StartByte..=EndByte` inklusif;
 /// `CurrentByte` = byte terakhir yang sudah diterima, jadi batas unduh berikutnya adalah
 /// `CurrentByte + 1` dan segmen selesai ketika `CurrentByte > EndByte`.
@@ -167,6 +203,21 @@ pub struct DownloadItem {
     /// Latensi koneksi HTTP/TTFB ke server unduhan dalam milidetik.
     #[serde(rename = "LatencyMs", default)]
     pub latency_ms: Option<u32>,
+    /// Priority item dalam antrean (lebih tinggi dijalankan lebih dulu).
+    #[serde(rename = "Priority", default)]
+    pub priority: i32,
+    /// Batas kecepatan per item dalam KB/s (`0` = tanpa batas khusus item).
+    #[serde(rename = "SpeedLimitKbps", default)]
+    pub speed_limit_kbps: i32,
+    /// URL halaman share asal (mis. Gofile) untuk auto-refresh saat resume.
+    #[serde(rename = "SourceShareUrl", default)]
+    pub source_share_url: Option<String>,
+    /// Nama item di dalam share asal untuk mencocokkan file saat auto-refresh.
+    #[serde(rename = "ShareItemName", default)]
+    pub share_item_name: Option<String>,
+    /// Tulis ke `<save_path>.hfpart` selama aktif dan promote atomik saat lulus verifikasi.
+    #[serde(rename = "UseTempPartFile", default = "default_true")]
+    pub use_temp_part_file: bool,
 }
 
 impl Default for DownloadItem {
@@ -206,6 +257,11 @@ impl DownloadItem {
             server_location: None,
             server_ip: None,
             latency_ms: None,
+            priority: 0,
+            speed_limit_kbps: 0,
+            source_share_url: None,
+            share_item_name: None,
+            use_temp_part_file: true,
         }
     }
 
@@ -241,6 +297,18 @@ impl DownloadItem {
     pub fn meta_file_path(&self) -> String {
         format!("{}.hyperfetch.json", self.save_path)
     }
+
+    pub fn part_file_path(&self) -> String {
+        format!("{}.hfpart", self.save_path)
+    }
+
+    pub fn working_file_path(&self) -> String {
+        if self.use_temp_part_file && !self.save_path.is_empty() {
+            self.part_file_path()
+        } else {
+            self.save_path.clone()
+        }
+    }
 }
 
 /// Konfigurasi aplikasi — nama field/kunci sama dengan `AppConfig` C#.
@@ -270,10 +338,66 @@ pub struct AppConfig {
     pub theme_mode: String,
     #[serde(rename = "AskBeforeCapture", default = "default_true")]
     pub ask_before_capture: bool,
+    #[serde(rename = "MaxConcurrentDownloads", default = "default_max_concurrent")]
+    pub max_concurrent_downloads: i32,
+    #[serde(rename = "UseTempPartFile", default = "default_true")]
+    pub use_temp_part_file: bool,
+    #[serde(rename = "ProxyUrl", default)]
+    pub proxy_url: Option<String>,
+    #[serde(rename = "ProxyForAllRequests", default)]
+    pub proxy_for_all_requests: bool,
+    #[serde(rename = "UseSystemProxy", default)]
+    pub use_system_proxy: bool,
+    #[serde(rename = "GofileToken", default)]
+    pub gofile_token: Option<String>,
+    #[serde(rename = "GofileWtSalt", default)]
+    pub gofile_wt_salt: Option<String>,
+    #[serde(rename = "HostRules", default)]
+    pub host_rules: Vec<HostRule>,
+    #[serde(rename = "ScheduleEnabled", default)]
+    pub schedule_enabled: bool,
+    #[serde(rename = "ScheduleStartHour", default = "default_schedule_start")]
+    pub schedule_start_hour: i32,
+    #[serde(rename = "ScheduleEndHour", default = "default_schedule_end")]
+    pub schedule_end_hour: i32,
+    #[serde(rename = "ScheduleSpeedLimitKbps", default)]
+    pub schedule_speed_limit_kbps: i32,
+    #[serde(rename = "AutoResumeOnNetworkRestore", default = "default_true")]
+    pub auto_resume_on_network_restore: bool,
+    #[serde(rename = "AutoExtractArchives", default)]
+    pub auto_extract_archives: bool,
+    #[serde(rename = "ScanWithDefender", default)]
+    pub scan_with_defender: bool,
+    #[serde(rename = "PostQueueAction", default = "default_post_action")]
+    pub post_queue_action: String,
+    #[serde(rename = "ClipboardMonitor", default)]
+    pub clipboard_monitor: bool,
+    #[serde(rename = "YtDlpFallback", default)]
+    pub yt_dlp_fallback: bool,
+    #[serde(rename = "BridgeAuthToken", default)]
+    pub bridge_auth_token: String,
+    #[serde(rename = "CheckUpdatesOnStartup", default = "default_true")]
+    pub check_updates_on_startup: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_concurrent() -> i32 {
+    3
+}
+
+fn default_schedule_start() -> i32 {
+    23
+}
+
+fn default_schedule_end() -> i32 {
+    6
+}
+
+fn default_post_action() -> String {
+    post_action::NONE.to_string()
 }
 
 /// Nilai default C# (`AppConfig()`), dipakai juga sebagai nilai field yang hilang
@@ -296,6 +420,26 @@ impl Default for AppConfig {
             speed_limit_kbps: 0,
             theme_mode: "Dark".to_string(),
             ask_before_capture: true,
+            max_concurrent_downloads: 3,
+            use_temp_part_file: true,
+            proxy_url: None,
+            proxy_for_all_requests: false,
+            use_system_proxy: false,
+            gofile_token: None,
+            gofile_wt_salt: None,
+            host_rules: Vec::new(),
+            schedule_enabled: false,
+            schedule_start_hour: 23,
+            schedule_end_hour: 6,
+            schedule_speed_limit_kbps: 0,
+            auto_resume_on_network_restore: true,
+            auto_extract_archives: false,
+            scan_with_defender: false,
+            post_queue_action: post_action::NONE.to_string(),
+            clipboard_monitor: false,
+            yt_dlp_fallback: false,
+            bridge_auth_token: String::new(),
+            check_updates_on_startup: true,
         }
     }
 }
@@ -372,7 +516,7 @@ pub struct AppConstants;
 
 impl AppConstants {
     pub const APP_NAME: &'static str = "HyperFetch";
-    pub const VERSION: &'static str = "1.2.0";
+    pub const VERSION: &'static str = "1.4.0";
     pub const DEFAULT_PORT: i32 = 10014;
     pub const DEFAULT_CONNECTIONS: i32 = 8;
     pub const SPEED_PRESETS_KBPS: [i32; 6] = [0, 512, 1024, 2048, 5120, 10240];

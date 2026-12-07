@@ -13,7 +13,13 @@ use std::path::Path;
 /// Ekstensi yang diperiksa, case-insensitive persis himpunan C#
 /// (`PortableExecutableExtensions`).
 fn is_portable_executable_ext(path: &Path) -> bool {
-    match path.extension() {
+    let effective = match path.extension() {
+        Some(ext) if ext.to_string_lossy().eq_ignore_ascii_case("hfpart") => {
+            Path::new(path.file_stem().unwrap_or_default())
+        }
+        _ => path,
+    };
+    match effective.extension() {
         Some(ext) => {
             let ext = ext.to_string_lossy().to_ascii_lowercase();
             matches!(ext.as_str(), "exe" | "dll" | "sys" | "ocx" | "cpl" | "scr" | "efi")
@@ -26,14 +32,19 @@ fn is_portable_executable_ext(path: &Path) -> bool {
 /// yang dideklarasikannya melewati akhir berkas. `Err` diisi pesan yang sama persis
 /// dengan C#.
 pub fn validate_completed_binary(path: &Path) -> Result<(), String> {
-    if !is_portable_executable_ext(path) {
+    validate_completed_binary_as(path, path)
+}
+
+/// Validasi isi PE di `data_path` memakai ekstensi logis dari `logical_path`.
+pub fn validate_completed_binary_as(data_path: &Path, logical_path: &Path) -> Result<(), String> {
+    if !is_portable_executable_ext(logical_path) {
         return Ok(());
     }
 
     // File::open di Windows memakai FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
     // (share penuh), jadi berkas yang masih ditulis pun tetap bisa dibaca — paritas
     // `FileShare.ReadWrite` di C#.
-    let mut file = match File::open(path) {
+    let mut file = match File::open(data_path) {
         Ok(f) => f,
         Err(_) => return Ok(()),
     };

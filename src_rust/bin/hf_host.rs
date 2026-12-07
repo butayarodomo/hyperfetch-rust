@@ -11,22 +11,31 @@
 //! - program tidak pernah panic: semua kegagalan I/O mengakhiri loop dengan kode 0.
 
 use std::io;
+use std::time::Duration;
 
-use hyperfetch::host::native::{bridge_base_from, handle_message, read_message, write_message};
+use hyperfetch::host::native::{
+    bridge_base_from, handle_message_with_token, read_message, write_message,
+};
 use hyperfetch::storage::StorageManager;
 
-/// Base URL bridge: `HYPERFETCH_BRIDGE` bila ada dan tidak kosong (env menang), kalau
-/// tidak `ServerPort` dari `config.json` di direktori exe (paritas `GetConfiguredPort`),
-/// dengan fallback 10014 untuk port tidak valid.
-fn bridge_base() -> String {
-    if let Some(value) = std::env::var("HYPERFETCH_BRIDGE")
+/// Base URL bridge dan token autentikasi dari env / `config.json`.
+fn bridge_config() -> (String, Option<String>) {
+    let config = StorageManager::with_base(StorageManager::base_app_dir()).load_config();
+    let base = std::env::var("HYPERFETCH_BRIDGE")
         .ok()
         .filter(|value| !value.trim().is_empty())
-    {
-        return value;
-    }
-    let config = StorageManager::with_base(StorageManager::base_app_dir()).load_config();
-    bridge_base_from(config.server_port)
+        .unwrap_or_else(|| bridge_base_from(config.server_port));
+    let token = std::env::var("HYPERFETCH_TOKEN")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            if config.bridge_auth_token.trim().is_empty() {
+                None
+            } else {
+                Some(config.bridge_auth_token)
+            }
+        });
+    (base, token)
 }
 
 /// Frame error JSON untuk frame native messaging yang rusak.
@@ -35,7 +44,7 @@ fn error_frame(message: &str) -> String {
 }
 
 fn main() {
-    let base = bridge_base();
+    let (base, token) = bridge_config();
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -60,7 +69,12 @@ fn main() {
             Ok(Some(payload)) => {
                 // UTF-8 tidak valid tidak boleh panic: lossy.
                 let text = String::from_utf8_lossy(&payload);
-                let reply = runtime.block_on(handle_message(&text, &base));
+                let reply = runtime.block_on(handle_message_with_token(
+                    &text,
+                    &base,
+                    token.as_deref(),
+                    Duration::from_millis(3000),
+                ));
                 if write_message(&mut writer, reply.as_bytes()).is_err() {
                     break;
                 }

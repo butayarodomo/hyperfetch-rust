@@ -12,3 +12,4 @@
 // menemukan grup ikonnya).
 #define IDI_ICON1 1
 IDI_ICON1 ICON "Hyperfetch.ico"
+1 24 "hyperfetch.manifest"

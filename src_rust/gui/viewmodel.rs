@@ -14,9 +14,24 @@
 //!
 //! Modul ini hanya bergantung pada `crate::models`; `egui` sengaja tidak diimpor.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::models::{status, DownloadItem};
+
+/// Kolom tabel yang bisa di-sort di UI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortColumn {
+    Name,
+    Size,
+    Status,
+    Progress,
+    Speed,
+    Parts,
+    TimeLeft,
+    Category,
+    AddedAt,
+}
 
 /// Kategori rail yang punya perlakuan khusus (selain pencocokan `item.category`).
 pub const ALL_CATEGORIES: &str = "All Downloads";
@@ -90,7 +105,15 @@ pub struct UiState {
     pub category: String,
     /// Snapshot item terakhir dari `refresh` (dipakai untuk filter, hover, popup, path).
     pub items: Vec<DownloadItem>,
-    /// Salinan item terakhir (indeks setelah filter kategori + search).
+    /// Multi-seleksi id item (untuk operasi batch/Ctrl/Shift/checkbox).
+    pub selected_ids: BTreeSet<String>,
+    /// Anchor untuk seleksi rentang (Shift+Click).
+    pub selection_anchor: Option<String>,
+    /// Kolom sort aktif (`None` = urutan asli dari manager).
+    pub sort_column: Option<SortColumn>,
+    /// Arah sort aktif (`true` = ascending, `false` = descending).
+    pub sort_ascending: bool,
+    /// Salinan item terakhir (indeks setelah filter kategori + search + sort).
     visible: Vec<usize>,
     /// Indeks item terpilih (indeks ke `items`), bukan posisi baris.
     selected: Option<usize>,
@@ -126,6 +149,10 @@ impl UiState {
             query: String::new(),
             category: ALL_CATEGORIES.to_string(),
             items: Vec::new(),
+            selected_ids: BTreeSet::new(),
+            selection_anchor: None,
+            sort_column: None,
+            sort_ascending: true,
             visible: Vec::new(),
             selected: None,
             hovered: None,
@@ -175,9 +202,44 @@ impl UiState {
             .map(|it| it.id.clone());
 
         self.items = items.to_vec();
+        let existing_ids: BTreeSet<&str> = self.items.iter().map(|it| it.id.as_str()).collect();
+        self.selected_ids.retain(|id| existing_ids.contains(id.as_str()));
+        if let Some(ref anchor) = self.selection_anchor {
+            if !existing_ids.contains(anchor.as_str()) {
+                self.selection_anchor = None;
+            }
+        }
         self.recompute_visible();
 
         self.selected = selected_id.and_then(|id| self.items.iter().position(|it| it.id == id));
+        if let Some(idx) = self.selected {
+            if self.selected_ids.is_empty() {
+                self.selected_ids.insert(self.items[idx].id.clone());
+            }
+        }
+    }
+
+    /// Buang popup yatim untuk item yang sudah dihapus dari snapshot `items`.
+    pub fn prune_missing_ids(&mut self) {
+        let existing: BTreeSet<&str> = self.items.iter().map(|it| it.id.as_str()).collect();
+        self.popups.retain(|id, _| existing.contains(id.as_str()));
+        self.selected_ids.retain(|id| existing.contains(id.as_str()));
+    }
+
+    /// Toggle sorting pada satu kolom (`asc` -> `desc` -> default).
+    pub fn toggle_sort(&mut self, column: SortColumn) {
+        if self.sort_column == Some(column) {
+            if self.sort_ascending {
+                self.sort_ascending = false;
+            } else {
+                self.sort_column = None;
+                self.sort_ascending = true;
+            }
+        } else {
+            self.sort_column = Some(column);
+            self.sort_ascending = true;
+        }
+        self.recompute_visible();
     }
 
     /// Indeks item yang terlihat setelah filter kategori + search (urutan tetap).
@@ -210,6 +272,11 @@ impl UiState {
             return RowEvent::None;
         };
         self.selected = Some(item_index);
+        if let Some(it) = self.items.get(item_index) {
+            self.selected_ids.clear();
+            self.selected_ids.insert(it.id.clone());
+            self.selection_anchor = Some(it.id.clone());
+        }
 
         // Deteksi double-click memakai INDEKS ITEM (bukan baris terlihat) supaya klik kedua
         // pada item yang sama tetap dikenali walau filter berubah dan barisnya pindah.
@@ -231,7 +298,133 @@ impl UiState {
     pub fn select(&mut self, row: usize) {
         if let Some(&item_index) = self.visible.get(row) {
             self.selected = Some(item_index);
+            if let Some(it) = self.items.get(item_index) {
+                self.selected_ids.clear();
+                self.selected_ids.insert(it.id.clone());
+                self.selection_anchor = Some(it.id.clone());
+            }
         }
+    }
+
+    /// Klik dengan modifier keyboard (Ctrl / Shift) untuk multi-select.
+    pub fn on_click_with_modifiers(
+        &mut self,
+        row: usize,
+        ctrl: bool,
+        shift: bool,
+        now_ms: u64,
+        double_click_ms: u64,
+    ) -> RowEvent {
+        if !ctrl && !shift {
+            return self.on_click(row, now_ms, double_click_ms);
+        }
+        let Some(&item_index) = self.visible.get(row) else {
+            return RowEvent::None;
+        };
+        let clicked_id = self.items[item_index].id.clone();
+
+        if shift {
+            let anchor_pos = self
+                .selection_anchor
+                .as_ref()
+                .and_then(|aid| {
+                    self.visible
+                        .iter()
+                        .position(|&idx| self.items.get(idx).is_some_and(|it| it.id == *aid))
+                })
+                .or_else(|| self.selected_visible_row())
+                .unwrap_or(row);
+            let (lo, hi) = if anchor_pos <= row {
+                (anchor_pos, row)
+            } else {
+                (row, anchor_pos)
+            };
+            if !ctrl {
+                self.selected_ids.clear();
+            }
+            for vis_idx in lo..=hi {
+                if let Some(&idx) = self.visible.get(vis_idx) {
+                    if let Some(it) = self.items.get(idx) {
+                        self.selected_ids.insert(it.id.clone());
+                    }
+                }
+            }
+            self.selected = Some(item_index);
+            return RowEvent::Selected;
+        }
+
+        // Ctrl+Click toggle
+        if self.selected_ids.contains(&clicked_id) {
+            self.selected_ids.remove(&clicked_id);
+            if self.selected == Some(item_index) {
+                self.selected = self
+                    .selected_ids
+                    .iter()
+                    .next()
+                    .and_then(|id| self.items.iter().position(|it| it.id == *id));
+            }
+        } else {
+            self.selected_ids.insert(clicked_id.clone());
+            self.selected = Some(item_index);
+            self.selection_anchor = Some(clicked_id);
+        }
+        RowEvent::Selected
+    }
+
+    /// Toggle checkbox satu baris tanpa menghapus seleksi baris lain.
+    pub fn toggle_row_checkbox(&mut self, row: usize) {
+        let Some(&item_index) = self.visible.get(row) else {
+            return;
+        };
+        let id = self.items[item_index].id.clone();
+        if self.selected_ids.contains(&id) {
+            self.selected_ids.remove(&id);
+            if self.selected == Some(item_index) {
+                self.selected = self
+                    .selected_ids
+                    .iter()
+                    .next()
+                    .and_then(|rem| self.items.iter().position(|it| it.id == *rem));
+            }
+        } else {
+            self.selected_ids.insert(id.clone());
+            self.selected = Some(item_index);
+            self.selection_anchor = Some(id);
+        }
+    }
+
+    /// Pilih semua baris yang sedang terlihat (`Ctrl+A` / checkbox header).
+    pub fn select_all_visible(&mut self) {
+        self.selected_ids.clear();
+        for &idx in &self.visible {
+            if let Some(it) = self.items.get(idx) {
+                self.selected_ids.insert(it.id.clone());
+            }
+        }
+        self.selected = self.visible.first().copied();
+        self.selection_anchor = self
+            .selected
+            .and_then(|idx| self.items.get(idx).map(|it| it.id.clone()));
+    }
+
+    /// Kosongkan seluruh seleksi multi-select.
+    pub fn clear_selection(&mut self) {
+        self.selected_ids.clear();
+        self.selected = None;
+        self.selection_anchor = None;
+    }
+
+    /// True bila item dengan `id` sedang dipilih.
+    pub fn is_selected(&self, id: &str) -> bool {
+        self.selected_ids.contains(id)
+    }
+
+    /// Item terpilih dalam urutan tampilan/items.
+    pub fn selected_items(&self) -> Vec<&DownloadItem> {
+        self.items
+            .iter()
+            .filter(|it| self.selected_ids.contains(&it.id))
+            .collect()
     }
 
     /// Baris terpilih saat ini (indeks item), `None` bila tidak ada.
@@ -354,6 +547,56 @@ impl UiState {
             })
             .map(|(idx, _)| idx)
             .collect();
+
+        if let Some(col) = self.sort_column {
+            let asc = self.sort_ascending;
+            let items = &self.items;
+            self.visible.sort_by(|&a_idx, &b_idx| {
+                let a = &items[a_idx];
+                let b = &items[b_idx];
+                let ord = compare_items_by_column(a, b, col);
+                if asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+        }
+    }
+}
+
+fn compare_items_by_column(a: &DownloadItem, b: &DownloadItem, col: SortColumn) -> Ordering {
+    match col {
+        SortColumn::Name => a
+            .file_name
+            .to_ascii_lowercase()
+            .cmp(&b.file_name.to_ascii_lowercase()),
+        SortColumn::Size => a.total_bytes.cmp(&b.total_bytes),
+        SortColumn::Status => a.status.cmp(&b.status),
+        SortColumn::Progress => a
+            .progress_percent()
+            .partial_cmp(&b.progress_percent())
+            .unwrap_or(Ordering::Equal),
+        SortColumn::Speed => a
+            .speed_bps
+            .partial_cmp(&b.speed_bps)
+            .unwrap_or(Ordering::Equal),
+        SortColumn::Parts => a.segments.len().cmp(&b.segments.len()),
+        SortColumn::TimeLeft => {
+            let eta = |it: &DownloadItem| -> f64 {
+                if it.status == status::DOWNLOADING && it.speed_bps > 1.0 && it.total_bytes > it.downloaded_bytes {
+                    (it.total_bytes - it.downloaded_bytes) as f64 / it.speed_bps
+                } else {
+                    f64::MAX
+                }
+            };
+            eta(a).partial_cmp(&eta(b)).unwrap_or(Ordering::Equal)
+        }
+        SortColumn::Category => a
+            .category
+            .to_ascii_lowercase()
+            .cmp(&b.category.to_ascii_lowercase()),
+        SortColumn::AddedAt => a.added_at.cmp(&b.added_at),
     }
 }
 

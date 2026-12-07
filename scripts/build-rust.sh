@@ -25,6 +25,7 @@ REL="target/release"
 OUT_DIR="${1:-dist-rust}"
 OUT="$REPO/$OUT_DIR"
 EXT_SRC="$REPO/../csharp/extension"   # aset extension milik versi C# (dipakai ulang apa adanya)
+[ -d "$EXT_SRC" ] || EXT_SRC="$REPO/extension"
 OBJDUMP="$HOME/tools/mingw64/bin/objdump.exe"
 
 say() { printf '[build-rust] %s\n' "$*"; }

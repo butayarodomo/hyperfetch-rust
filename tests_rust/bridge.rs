@@ -21,7 +21,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use hyperfetch::app::manager::DownloadManager;
-use hyperfetch::bridge::server::{http_get, http_get_full, http_post, LocalApiServer};
+use hyperfetch::bridge::server::{
+    http_get_full, http_get_with_token, http_post_with_token, LocalApiServer,
+};
 use hyperfetch::models::{status, AppConfig};
 
 use servers::FeatureServer;
@@ -89,10 +91,11 @@ struct HostProcess {
 }
 
 impl HostProcess {
-    /// Spawn `hf_host` dengan `HYPERFETCH_BRIDGE = bridge_url`; stdout dibaca di thread.
-    fn spawn(bridge_url: &str) -> Self {
+    /// Spawn `hf_host` dengan `HYPERFETCH_BRIDGE = bridge_url` + `HYPERFETCH_TOKEN = token`; stdout dibaca di thread.
+    fn spawn(bridge_url: &str, token: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_hf_host"))
             .env("HYPERFETCH_BRIDGE", bridge_url)
+            .env("HYPERFETCH_TOKEN", token)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -203,8 +206,8 @@ async fn start_bridge(port: u16, dir: PathBuf) -> (std::sync::Arc<DownloadManage
 }
 
 /// Jumlah item pada `GET /api/downloads` (0 bila transport/JSON gagal).
-async fn download_count(port: u16) -> usize {
-    let (code, body) = http_get(port, "/api/downloads").await;
+async fn download_count(port: u16, token: &str) -> usize {
+    let (code, body) = http_get_with_token(port, "/api/downloads", token).await;
     assert_eq!(code, 200, "GET /api/downloads harus 200");
     let v: serde_json::Value = serde_json::from_str(&body).expect("payload status JSON valid");
     v["downloads"].as_array().map(|a| a.len()).unwrap_or(0)
@@ -221,7 +224,7 @@ async fn test3_native_host_framing_to_bridge_end_to_end() {
     let (manager, handle) = start_bridge(19030, dir).await;
     let bridge = handle.start().await;
 
-    let mut host = HostProcess::spawn("http://127.0.0.1:19030");
+    let mut host = HostProcess::spawn("http://127.0.0.1:19030", bridge.auth_token());
 
     // --- ping ---
     host.send(r#"{"type":"ping"}"#);
@@ -257,7 +260,7 @@ async fn test3_native_host_framing_to_bridge_end_to_end() {
     );
 
     // --- item muncul di GET /api/downloads dengan Url benar ---
-    let (code, body) = http_get(19030, "/api/downloads").await;
+    let (code, body) = http_get_with_token(19030, "/api/downloads", bridge.auth_token()).await;
     assert_eq!(code, 200);
     let v: serde_json::Value = serde_json::from_str(&body).expect("payload status JSON");
     let downloads = v["downloads"].as_array().expect("downloads harus array");
@@ -340,18 +343,18 @@ async fn test16_bridge_rejects_excluded_host() {
     let (_manager, handle) = start_bridge(19032, dir).await;
     let bridge = handle.start().await;
 
-    let before = download_count(19032).await;
+    let before = download_count(19032, bridge.auth_token()).await;
     assert_eq!(before, 0, "queue harus kosong di awal");
 
     let body = r#"{"url":"https://web.telegram.org/k/d/123","fileName":"a.bin"}"#;
-    let (code, resp) = http_post(19032, "/api/downloads", body).await;
+    let (code, resp) = http_post_with_token(19032, "/api/downloads", body, bridge.auth_token()).await;
     assert_eq!(code, 400, "host dikecualikan harus 400: {resp}");
     assert_eq!(
         resp, r#"{"ok":false,"error":"Excluded host (in-browser service worker/SPA)"}"#,
         "body harus persis paritas C#"
     );
 
-    let after = download_count(19032).await;
+    let after = download_count(19032, bridge.auth_token()).await;
     assert_eq!(after, before, "capture dikecualikan tidak boleh menambah item");
 
     bridge.shutdown().await;
@@ -365,7 +368,7 @@ async fn hf_host_exits_zero_when_stdin_closes() {
     let (_manager, handle) = start_bridge(19033, dir).await;
     let bridge = handle.start().await;
 
-    let mut host = HostProcess::spawn("http://127.0.0.1:19033");
+    let mut host = HostProcess::spawn("http://127.0.0.1:19033", bridge.auth_token());
     host.send(r#"{"type":"ping"}"#);
     let pong = host.recv_json("ping");
     assert_eq!(pong["type"], serde_json::json!("pong"), "ping harus dibalas dulu: {pong}");

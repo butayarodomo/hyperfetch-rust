@@ -12,3 +12,7 @@ __pycache__/
 
 dist-linux/
 Hyperfetch.ico
+
+HyperFetchExt.crx
+crx-extension-id.txt
+*.pem

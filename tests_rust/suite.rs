@@ -2,7 +2,7 @@ mod servers;
 
 #[test]
 fn crate_exposes_version() {
-    assert_eq!(hyperfetch::VERSION, "1.3.3");
+    assert_eq!(hyperfetch::VERSION, "1.4.0");
 }
 
 /// Stub pembatalan: `watch::Receiver<bool>` (tanpa `tokio-util`). Dipanggil dari modul
@@ -1174,8 +1174,12 @@ mod runner_single {
             .unwrap()
             .contains("Portable executable is truncated"));
         assert!(
-            std::path::Path::new(&final_item.save_path).exists(),
-            "file tersangka tidak dihapus"
+            std::path::Path::new(&final_item.part_file_path()).exists(),
+            "file parsial .hfpart tersangka harus tetap ada untuk diagnosis"
+        );
+        assert!(
+            !std::path::Path::new(&final_item.save_path).exists(),
+            "file final tidak boleh dipromosikan bila PE terpotong"
         );
     }
 
@@ -1373,7 +1377,13 @@ mod runner_segmented {
         ctl_tx.send(true).unwrap();
         let paused = handle.await.unwrap();
         assert_eq!(paused.status, status::PAUSED, "err={:?}", paused.error_message);
-        let partial_len = std::fs::metadata(&paused.save_path).map(|m| m.len()).unwrap_or(0);
+        let partial_len = std::fs::metadata(paused.part_file_path())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(
+            !std::path::Path::new(&paused.save_path).exists(),
+            "saat pause file final belum dipromosikan"
+        );
 
         // jalan 2: resume dari meta
         let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
@@ -1651,9 +1661,12 @@ mod protocol_matrix {
 /// keempat key registry per-user. Test registry memakai subkey sementara di bawah
 /// `HKCU\Software\HyperFetchTest` supaya key produksi tidak pernah tersentuh.
 mod extension_registrar {
+    #[cfg(windows)]
     use hyperfetch::extension::{
-        compute_path_extension_id, host_manifest_json, install_and_register_all, read_registered_manifest,
-        register_native_host, RegistryRoot, FIXED_EXTENSION_ID, NATIVE_HOST_NAME,
+        install_and_register_all, read_registered_manifest, register_native_host, RegistryRoot,
+    };
+    use hyperfetch::extension::{
+        compute_path_extension_id, host_manifest_json, FIXED_EXTENSION_ID, NATIVE_HOST_NAME,
     };
 
     /// ID berbasis path: 32 karakter `a`-`p`, stabil, drive-letter case-insensitive,
@@ -2080,14 +2093,18 @@ mod digest_gate {
             .run(ctl)
             .await;
         assert_eq!(done.status, status::ERROR);
-        let msg = done.error_message.unwrap();
+        let msg = done.error_message.as_deref().unwrap();
         assert!(
             msg.contains(&bogus) && msg.contains(&hex::encode(sha2::Sha256::digest(&payload))),
             "pesan harus memuat kedua digest: {msg}"
         );
         assert!(
-            std::path::Path::new(&done.save_path).exists(),
-            "file tidak boleh dihapus"
+            std::path::Path::new(&done.part_file_path()).exists(),
+            "file parsial .hfpart tidak boleh dihapus saat digest mismatch"
+        );
+        assert!(
+            !std::path::Path::new(&done.save_path).exists(),
+            "file final tidak boleh dipromosikan saat digest mismatch"
         );
     }
 
@@ -2527,11 +2544,15 @@ mod resume_network {
             "pesan harus menjelaskan spot-check gagal: {:?}",
             done.error_message
         );
-        // INTI: progres tidak boleh dihapus. File tetap berisi paruh pertama yang sudah benar.
+        // INTI: progres tidak boleh dihapus. File parsial tetap berisi paruh pertama yang sudah benar di .hfpart.
         assert_eq!(
-            std::fs::read(&done.save_path).unwrap(),
+            std::fs::read(done.part_file_path()).unwrap(),
             payload[..half as usize].to_vec(),
             "satu blip jaringan tidak boleh menghapus progres yang sudah terunduh"
+        );
+        assert!(
+            !std::path::Path::new(&done.save_path).exists(),
+            "file parsial tidak boleh dipromosikan ke final path sebelum lengkap"
         );
         assert!(
             done.restart_reason.is_none(),
@@ -2699,10 +2720,21 @@ mod manager {
         let dir = super::scratch("manager_pause");
         let cfg = manager_config(&dir, 0);
         let mgr = DownloadManager::new(cfg, dir.clone());
-        // Perlambat transfer supaya status `Downloading` cukup lama untuk dipause secara
-        // deterministik (localhost tanpa batas laju selesai dalam milidetik).
-        hyperfetch::limiter::GlobalSpeedLimiter::set_limit_kbps(256);
-        let id = mgr.add_url(&srv.url, None).unwrap();
+        // Perlambat transfer khusus item ini (256 KB/s) supaya status `Downloading` cukup lama
+        // untuk dipause secara deterministik tanpa mengganggu GlobalSpeedLimiter test paralel lain.
+        let id = mgr
+            .enqueue_with_options(
+                hyperfetch::app::manager::CaptureRequest {
+                    url: srv.url.clone(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                0,
+                256,
+                true,
+            )
+            .unwrap();
 
         assert!(
             wait_status(&mgr, &id, status::DOWNLOADING, Duration::from_secs(30)).await,
@@ -2751,9 +2783,6 @@ mod manager {
             payload,
             "byte harus identik setelah pause+resume"
         );
-
-        // Jangan tinggalkan batas laju global aktif untuk test setelahnya.
-        hyperfetch::limiter::GlobalSpeedLimiter::set_limit_kbps(0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2948,7 +2977,9 @@ mod bridge_routes {
     use std::time::{Duration, Instant};
 
     use hyperfetch::app::manager::DownloadManager;
-    use hyperfetch::bridge::server::{http_get, http_post, LocalApiServer};
+    use hyperfetch::bridge::server::{
+        http_get, http_get_with_token, http_post_with_token, LocalApiServer,
+    };
     use hyperfetch::models::AppConfig;
 
     fn config_for(dir: &std::path::Path, port: u16) -> AppConfig {
@@ -3005,8 +3036,8 @@ mod bridge_routes {
         assert_eq!(code, 200);
         assert_eq!(body, "{\"ok\":true}", "body OPTIONS harus persis tanpa spasi");
         assert!(
-            headers.contains("Access-Control-Allow-Origin: *"),
-            "header CORS origin hilang: {headers}"
+            headers.contains("Access-Control-Allow-Origin: http://127.0.0.1:"),
+            "header CORS loopback origin hilang: {headers}"
         );
         assert!(
             headers.contains("Access-Control-Allow-Headers: Content-Type"),
@@ -3024,15 +3055,17 @@ mod bridge_routes {
         let h = start("bridge_ping", 19001).await;
         let port = h.port();
 
-        let (code, body) = http_get(port, "/api/ping").await;
+        let tok = h.auth_token();
+        let (code, body) = http_get_with_token(port, "/api/ping", tok).await;
         assert_eq!(code, 200);
         let v: serde_json::Value = serde_json::from_str(&body).expect("payload JSON");
         assert_eq!(v["ok"], serde_json::json!(true));
         assert_eq!(v["app"], "Hyperfetch");
         assert!(v["downloads"].is_array(), "payload: {body}");
 
-        let (code_status, body_status) = http_get(port, "/api/status").await;
-        let (code_downloads, body_downloads) = http_get(port, "/api/downloads").await;
+        let (code_status, body_status) = http_get_with_token(port, "/api/status", tok).await;
+        let (code_downloads, body_downloads) =
+            http_get_with_token(port, "/api/downloads", tok).await;
         assert_eq!(code_status, 200);
         assert_eq!(code_downloads, 200);
         assert_eq!(body, body_status, "/api/status harus memakai payload yang sama");
@@ -3133,7 +3166,7 @@ mod bridge_routes {
         let mgr = Arc::new(DownloadManager::new(cfg.clone(), dir.clone()));
         let handle = LocalApiServer::new(19011, mgr, cfg).start().await;
         assert_eq!(
-            http_post(19011, "/api/downloads", "null").await,
+            http_post_with_token(19011, "/api/downloads", "null", handle.auth_token()).await,
             (400, "{\"ok\":false,\"error\":\"Missing url\"}".into())
         );
         handle.shutdown().await;
@@ -3146,7 +3179,7 @@ mod bridge_routes {
         let mgr = Arc::new(DownloadManager::new(cfg.clone(), dir.clone()));
         let handle = LocalApiServer::new(19012, mgr, cfg).start().await;
         assert_eq!(
-            http_post(19012, "/api/action", "null").await,
+            http_post_with_token(19012, "/api/action", "null", handle.auth_token()).await,
             (400, "{\"ok\":false}".into())
         );
         handle.shutdown().await;
@@ -3156,7 +3189,7 @@ mod bridge_routes {
     async fn server_stops_on_shutdown() {
         let h = start("bridge_shutdown", 19004).await;
         let port = h.port();
-        let (code, _) = http_get(port, "/api/ping").await;
+        let (code, _) = http_get_with_token(port, "/api/ping", h.auth_token()).await;
         assert_eq!(code, 200, "server harus hidup sebelum shutdown");
 
         h.shutdown().await;
@@ -3193,11 +3226,13 @@ mod bridge_routes {
         let h = start("bridge_capture_missing_url", 19005).await;
         let port = h.port();
 
-        let (code, body) = http_post(port, "/api/downloads", "{}").await;
+        let tok = h.auth_token();
+        let (code, body) = http_post_with_token(port, "/api/downloads", "{}", tok).await;
         assert_eq!(code, 400, "body tanpa url harus 400");
         assert_eq!(body, "{\"ok\":false,\"error\":\"Missing url\"}");
 
-        let (code_ws, body_ws) = http_post(port, "/api/downloads", "{\"url\":\"   \"}").await;
+        let (code_ws, body_ws) =
+            http_post_with_token(port, "/api/downloads", "{\"url\":\"   \"}", tok).await;
         assert_eq!(code_ws, 400, "url whitespace harus 400");
         assert_eq!(body_ws, "{\"ok\":false,\"error\":\"Missing url\"}");
         h.shutdown().await;
@@ -3207,9 +3242,10 @@ mod bridge_routes {
     async fn capture_excluded_host_is_rejected() {
         let h = start("bridge_capture_excluded", 19008).await;
         let port = h.port();
+        let tok = h.auth_token();
 
         let b = r#"{"url":"https://web.telegram.org/k/d/123","fileName":"a.bin"}"#;
-        let (code, body) = http_post(port, "/api/downloads", b).await;
+        let (code, body) = http_post_with_token(port, "/api/downloads", b, tok).await;
         assert_eq!(code, 400, "host dikecualikan harus 400");
         assert_eq!(
             body,
@@ -3217,7 +3253,7 @@ mod bridge_routes {
         );
 
         // Capture yang ditolak tidak boleh menambah item ke queue.
-        let (_, status) = http_get(port, "/api/downloads").await;
+        let (_, status) = http_get_with_token(port, "/api/downloads", tok).await;
         let v: serde_json::Value = serde_json::from_str(&status).expect("payload JSON");
         assert_eq!(
             v["downloads"].as_array().unwrap().len(),
@@ -3232,11 +3268,13 @@ mod bridge_routes {
         let h = start("bridge_action_missing", 19009).await;
         let port = h.port();
 
-        let (code, body) = http_post(port, "/api/action", "{}").await;
+        let tok = h.auth_token();
+        let (code, body) = http_post_with_token(port, "/api/action", "{}", tok).await;
         assert_eq!(code, 400, "action tanpa id/action harus 400");
         assert_eq!(body, "{\"ok\":false}");
 
-        let (code_id, body_id) = http_post(port, "/api/action", "{\"id\":\"x\"}").await;
+        let (code_id, body_id) =
+            http_post_with_token(port, "/api/action", "{\"id\":\"x\"}", tok).await;
         assert_eq!(code_id, 400, "action tanpa action harus 400");
         assert_eq!(body_id, "{\"ok\":false}");
         h.shutdown().await;
@@ -3245,10 +3283,11 @@ mod bridge_routes {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn action_unknown_id_still_returns_ok() {
         let h = start("bridge_action_unknown", 19010).await;
-        let (code, body) = http_post(
+        let (code, body) = http_post_with_token(
             h.port(),
             "/api/action",
             "{\"id\":\"tidak-ada\",\"action\":\"pause\"}",
+            h.auth_token(),
         )
         .await;
         assert_eq!(code, 200, "aksi tak dikenal tetap 200 (paritas C#)");
@@ -3277,13 +3316,13 @@ mod bridge_routes {
             srv.url
         );
         assert_eq!(
-            http_post(port, "/api/downloads", &body).await,
+            http_post_with_token(port, "/api/downloads", &body, h.auth_token()).await,
             (200, "{\"ok\":true,\"status\":\"captured\"}".to_string()),
             "capture dengan hash benar harus 200 captured"
         );
 
         // Segera (item sudah di queue): kunci wajib dashboard harus hadir.
-        let (_, status) = http_get(port, "/api/downloads").await;
+        let (_, status) = http_get_with_token(port, "/api/downloads", h.auth_token()).await;
         let v: serde_json::Value = serde_json::from_str(&status).expect("payload JSON");
         let item = v["downloads"]
             .as_array()
@@ -3449,7 +3488,7 @@ mod bridge_routes {
             .expect("port bebas harus mengembalikan Ok");
         assert_eq!(handle.port(), 19042);
         // Server benar-benar hidup: request nyata dijawab.
-        let (code, body) = http_get(handle.port(), "/api/ping").await;
+        let (code, body) = http_get_with_token(handle.port(), "/api/ping", handle.auth_token()).await;
         assert_eq!(code, 200);
         assert!(body.contains("\"Hyperfetch\""), "body: {body}");
         handle.shutdown().await;
@@ -3614,7 +3653,7 @@ mod native_host {
     use std::time::{Duration, Instant};
 
     use hyperfetch::app::manager::DownloadManager;
-    use hyperfetch::bridge::server::{http_get, LocalApiServer};
+    use hyperfetch::bridge::server::{http_get_with_token, LocalApiServer};
     use hyperfetch::host::native::{
         handle_message, handle_message_with, is_daemon_alive, read_message, spawn_daemon_once,
         write_message, MAX_MESSAGE_BYTES,
@@ -3770,13 +3809,20 @@ mod native_host {
             r#"{{"type":"download","url":"{}","fileName":"p.bin"}}"#,
             srv.url
         );
-        let reply = handle_message(&msg, &base).await;
+        let reply = hyperfetch::host::native::handle_message_with_token(
+            &msg,
+            &base,
+            Some(handle.auth_token()),
+            std::time::Duration::from_millis(500),
+        )
+        .await;
         let v: serde_json::Value = serde_json::from_str(&reply).expect(&reply);
         assert_eq!(v["ok"], serde_json::json!(true), "reply: {reply}");
         assert_eq!(v["type"], "download_ack", "reply: {reply}");
         assert_eq!(v["status"], "captured", "reply: {reply}");
 
-        let (code, status_body) = http_get(19051, "/api/downloads").await;
+        let (code, status_body) =
+            http_get_with_token(19051, "/api/downloads", handle.auth_token()).await;
         assert_eq!(code, 200);
         let sv: serde_json::Value = serde_json::from_str(&status_body).expect("payload JSON");
         assert!(
@@ -3808,13 +3854,20 @@ mod native_host {
             r#"{{"type":"weird","url":"{}","fileName":"w.bin"}}"#,
             srv.url
         );
-        let reply = handle_message(&msg, &base).await;
+        let reply = hyperfetch::host::native::handle_message_with_token(
+            &msg,
+            &base,
+            Some(handle.auth_token()),
+            std::time::Duration::from_millis(500),
+        )
+        .await;
         let v: serde_json::Value = serde_json::from_str(&reply).expect(&reply);
         assert_eq!(v["ok"], serde_json::json!(true), "reply: {reply}");
         assert_eq!(v["type"], "download_ack", "reply: {reply}");
         assert_eq!(v["status"], "captured", "reply: {reply}");
 
-        let (code, status_body) = http_get(19052, "/api/downloads").await;
+        let (code, status_body) =
+            http_get_with_token(19052, "/api/downloads", handle.auth_token()).await;
         assert_eq!(code, 200);
         let sv: serde_json::Value = serde_json::from_str(&status_body).expect("payload JSON");
         assert!(
@@ -3834,9 +3887,11 @@ mod native_host {
         let handle = LocalApiServer::new(19053, mgr.clone(), cfg).start().await;
         let base = handle.url();
 
-        let reply = handle_message(
+        let reply = hyperfetch::host::native::handle_message_with_token(
             "{\"type\":\"download\",\"url\":\"https://web.telegram.org/k/stream/abcdef\"}",
             &base,
+            Some(handle.auth_token()),
+            std::time::Duration::from_millis(500),
         )
         .await;
         let v: serde_json::Value = serde_json::from_str(&reply).expect(&reply);
@@ -3862,8 +3917,14 @@ mod native_host {
         let handle = LocalApiServer::new(19050, mgr, cfg).start().await;
         let base = handle.url();
 
-        assert!(is_daemon_alive(&base).await, "probe pertama harus hidup");
-        assert!(is_daemon_alive(&base).await, "probe kedua harus hidup");
+        assert!(
+            hyperfetch::host::native::is_daemon_alive_with_token(&base, Some(handle.auth_token())).await,
+            "probe pertama harus hidup"
+        );
+        assert!(
+            hyperfetch::host::native::is_daemon_alive_with_token(&base, Some(handle.auth_token())).await,
+            "probe kedua harus hidup"
+        );
         handle.shutdown().await;
     }
 
@@ -5234,6 +5295,7 @@ mod gui_dialogs {
             referer: " https://ref.example/page ".to_string(),
             connections: 4,
             start_immediately: false,
+            ..AddUrlForm::default()
         };
         let out = add_url_result(&form).unwrap();
         assert_eq!(out.url, "https://example.com/a.zip");

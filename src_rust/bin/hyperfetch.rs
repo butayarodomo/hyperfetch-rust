@@ -23,7 +23,8 @@ use std::time::Duration;
 
 use hyperfetch::app::cli::parse_args;
 use hyperfetch::app::manager::DownloadManager;
-use hyperfetch::bridge::server::{LocalApiServer, LocalApiServerHandle};
+use hyperfetch::bridge::server::{generate_auth_token, LocalApiServer, LocalApiServerHandle};
+use hyperfetch::clipboard::ClipboardMonitor;
 use hyperfetch::gui::app::{HyperFetchApp, WINDOW_MIN_SIZE, WINDOW_SIZE};
 #[cfg(not(unix))]
 use hyperfetch::gui::tray::request_show_dashboard;
@@ -32,9 +33,14 @@ use hyperfetch::gui::tray::{
 };
 use hyperfetch::gui::{icon, platform, theme, viewmodel::parse_start_hidden};
 use hyperfetch::limiter::GlobalSpeedLimiter;
+use hyperfetch::network::{NetworkWatcher, OsConnectivityProbe};
+use hyperfetch::scheduler::SchedulerService;
 use hyperfetch::storage::StorageManager;
+use tokio_util::sync::CancellationToken;
 
 fn main() {
+    #[cfg(windows)]
+    enable_per_monitor_v2_dpi();
     platform::install_crash_hook("Hyperfetch");
     #[cfg(windows)]
     set_app_user_model_id();
@@ -96,6 +102,32 @@ fn set_app_user_model_id() {
     }
 }
 
+#[cfg(windows)]
+fn enable_per_monitor_v2_dpi() {
+    use windows::core::s;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryA};
+    struct LibGuard(HMODULE);
+    impl Drop for LibGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+    unsafe {
+        let Ok(hmod) = LoadLibraryA(s!("user32.dll")) else {
+            return;
+        };
+        let _guard = LibGuard(hmod);
+        if let Some(proc_addr) = GetProcAddress(hmod, s!("SetProcessDpiAwarenessContext")) {
+            let func: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(proc_addr);
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+            let _ = func(-4isize);
+        }
+    }
+}
+
 /// Wayland `winit::Window::set_visible(false)` adalah no-op, jadi menyembunyikan jendela
 /// lewat `ViewportCommand::Visible(false)` membuat jendela tetap terbuka dengan kanvas kosong.
 fn display_supports_window_hide(cc: &eframe::CreationContext<'_>) -> bool {
@@ -113,8 +145,18 @@ struct GuiRunner {
     app: HyperFetchApp,
     /// Runtime tokio hidup selama window hidup; `tokio::spawn` dari manager butuh konteks ini.
     runtime: tokio::runtime::Runtime,
+    /// Root cancellation token untuk seluruh layanan latar belakang.
+    root_cancel: CancellationToken,
+    /// Manager unduhan (untuk graceful async shutdown).
+    manager: Arc<DownloadManager>,
     /// Bridge HTTP; di-shutdown saat keluar eksplisit.
     api: Option<LocalApiServerHandle>,
+    /// Layanan penjadwalan kecepatan & jam aktif.
+    scheduler: Option<SchedulerService>,
+    /// Pemantau konektivitas jaringan OS untuk auto-resume.
+    network_watcher: Option<NetworkWatcher>,
+    /// Monitor clipboard opsional.
+    clipboard_monitor: Option<ClipboardMonitor>,
     /// Permintaan tampilkan dashboard dari instance kedua (lewat named event).
     wake_requested: Arc<AtomicBool>,
     /// Counter frame awal untuk memaksa `Visible(false)` ulang setelah `eframe`
@@ -156,14 +198,32 @@ impl GuiRunner {
     }
 
     fn shutdown_background(&mut self) {
+        self.root_cancel.cancel();
         #[cfg(any(windows, unix))]
         if let Some(mut listener) = self.wake_listener.take() {
             listener.shutdown();
         }
         stop_tray();
-        if let Some(api) = self.api.take() {
-            self.runtime.block_on(api.shutdown());
-        }
+        let manager = self.manager.clone();
+        let api = self.api.take();
+        let scheduler = self.scheduler.take();
+        let net = self.network_watcher.take();
+        let clip = self.clipboard_monitor.take();
+        self.runtime.block_on(async move {
+            manager.shutdown().await;
+            if let Some(a) = api {
+                a.shutdown().await;
+            }
+            if let Some(s) = scheduler {
+                s.shutdown().await;
+            }
+            if let Some(n) = net {
+                n.shutdown().await;
+            }
+            if let Some(c) = clip {
+                c.shutdown().await;
+            }
+        });
     }
 }
 
@@ -256,7 +316,12 @@ impl eframe::App for GuiRunner {
 /// `startup_url` (bila ada) diantrekan — paritas `ProcessCommandLineArgs` C#.
 fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
     let base_dir = StorageManager::base_app_dir();
-    let cfg = StorageManager::with_base(&base_dir).load_config();
+    let storage = StorageManager::with_base(&base_dir);
+    let mut cfg = storage.load_config();
+    if cfg.bridge_auth_token.trim().is_empty() {
+        cfg.bridge_auth_token = generate_auth_token();
+        storage.save_config(&cfg);
+    }
     GlobalSpeedLimiter::set_limit_kbps(cfg.speed_limit_kbps);
     if !cfg.theme_mode.trim().is_empty() {
         theme::set_mode(&cfg.theme_mode);
@@ -268,11 +333,33 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
         .build()
         .map_err(|err| err.to_string())?;
     let manager = Arc::new(DownloadManager::new(cfg.clone(), base_dir));
+    let root_cancel = CancellationToken::new();
 
-    let api = {
-        let manager = manager.clone();
-        let cfg = cfg.clone();
-        runtime.block_on(async move { LocalApiServer::new(port, manager, cfg).try_start().await })
+    let (api, scheduler, network_watcher, mut clipboard_monitor) = {
+        let manager_api = manager.clone();
+        let manager_weak = Arc::downgrade(&manager);
+        let cfg_api = cfg.clone();
+        let cancel_bg = root_cancel.clone();
+        runtime.block_on(async move {
+            let mut api_builder = LocalApiServer::new(port, manager_api, cfg_api.clone());
+            for id in hyperfetch::extension::load_extra_crx_extension_ids() {
+                api_builder = api_builder.with_extension_origin(format!("chrome-extension://{id}"));
+            }
+            let api = api_builder.try_start().await;
+            let sched = SchedulerService::start(manager_weak.clone(), &cancel_bg);
+            let net = NetworkWatcher::start(
+                manager_weak,
+                OsConnectivityProbe,
+                Duration::from_secs(10),
+                &cancel_bg,
+            );
+            let clip = ClipboardMonitor::start(
+                cfg_api.clipboard_monitor,
+                cfg_api.captured_extensions.clone(),
+                &cancel_bg,
+            );
+            (api, sched, net, clip)
+        })
     };
     let api = match api {
         Ok(handle) => handle,
@@ -299,6 +386,15 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
     };
 
     let mut app = HyperFetchApp::new(manager.clone(), cfg.clone(), hidden, tray_rx);
+    {
+        let (_dummy_tx, dummy_rx) = tokio::sync::mpsc::channel(1);
+        let real_rx = std::mem::replace(&mut clipboard_monitor.rx, dummy_rx);
+        app.set_clipboard_receiver(real_rx);
+    }
+    if cfg.check_updates_on_startup {
+        let _guard = runtime.enter();
+        app.trigger_update_check();
+    }
     if let Some(url) = startup_url.as_deref() {
         let _guard = runtime.enter();
         let _ = manager.add_url(url, None);
@@ -353,10 +449,24 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
             #[cfg(any(windows, unix))]
             let wake_listener =
                 spawn_wake_listener(cc.egui_ctx.clone(), wake_requested.clone());
+            #[cfg(windows)]
+            {
+                use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+                if let Ok(wh) = cc.window_handle() {
+                    if let RawWindowHandle::Win32(h) = wh.as_raw() {
+                        app.set_window_hwnd_raw(h.hwnd.get());
+                    }
+                }
+            }
             Ok(Box::new(GuiRunner {
                 app,
                 runtime,
+                root_cancel,
+                manager,
                 api: Some(api),
+                scheduler: Some(scheduler),
+                network_watcher: Some(network_watcher),
+                clipboard_monitor: Some(clipboard_monitor),
                 wake_requested,
                 hide_enforce_frames: if hidden && supports_window_hide { 3 } else { 0 },
                 supports_window_hide,
@@ -387,14 +497,17 @@ fn forward_url(url: &str) {
     };
 
     let client = hyperfetch::engine::http::build_client();
+    let token = cfg.bridge_auth_token;
     let _ = runtime.block_on(async move {
-        client
+        let mut req = client
             .post(&target)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .timeout(Duration::from_secs(3))
-            .body(body)
-            .send()
-            .await
+            .body(body);
+        if !token.trim().is_empty() {
+            req = req.header("X-Hyperfetch-Token", token);
+        }
+        req.send().await
     });
 }
 
@@ -553,6 +666,12 @@ mod unix_singleton {
         }
     }
 
+    impl Drop for WakeListener {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
     pub(super) fn spawn_wake_listener(
         ctx: egui::Context,
         wake_flag: Arc<AtomicBool>,
@@ -627,6 +746,13 @@ impl WakeListener {
         unsafe {
             let _ = CloseHandle(handle);
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WakeListener {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

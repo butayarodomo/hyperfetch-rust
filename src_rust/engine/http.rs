@@ -1,47 +1,28 @@
 //! Satu client HTTP bersama untuk engine (kontrak "Global Constraints" Task 1).
 //!
 //! **Jangan pernah** membangun `reqwest::Client` di modul engine lain — pakai
-//! [`build_client`]. Alasan: auto-decompress reqwest menghapus header
-//! `Content-Encoding` dan menggeser offset byte, merusak multi-segment `Range` dan
-//! membuat aturan engine "coded entity -> single stream" tidak pernah terpicu.
-//! Karena itu client mematikan gzip/deflate (`.no_gzip().no_deflate()`) dan mengirim
-//! `Accept-Encoding: identity` di setiap request, plus timeout 25 detik per request
-//! (paritas `CreateWebRequest` C#).
+//! [`build_client`] atau [`build_client_with_proxy`]. Auto-decompress reqwest dimatikan
+//! (`.no_gzip().no_deflate()`) dan `Accept-Encoding: identity` dikirim di setiap request.
 
 use std::error::Error as _;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING};
-use reqwest::Client;
+use reqwest::{Client, Proxy};
 
-/// Nilai `Accept-Encoding` yang dikirim setiap request engine. Server yang jujur
-/// membalas entitas identity; server yang mengabaikannya akan tetap di-dekode manual
-/// oleh runner sehingga offset byte range tetap benar.
+use crate::proxy::{detect_system_proxy, parse_proxy_spec, ProxySpec, Socks5ProxyBridge};
+
+/// Nilai `Accept-Encoding` yang dikirim setiap request engine.
 pub const ACCEPT_ENCODING_IDENTITY: &str = "identity";
 
-/// Timeout connect & idle read per operasi (detik). Paritas `CreateWebRequest` C#
-/// (`Timeout = 25000` ms per operasi baca/koneksi, bukan batas total seumur transfer).
+/// Timeout connect & idle read per operasi (detik).
 pub const REQUEST_TIMEOUT_SECS: u64 = 25;
 
-/// Ukuran maksimal koneksi idle per host di pool keep-alive bersama agar
-/// worker segmen bisa menggunakan ulang soket TCP/TLS secara langsung.
 const POOL_MAX_IDLE_PER_HOST: usize = 64;
-/// Masa simpan koneksi idle di pool sebelum ditutup (detik).
 const POOL_IDLE_TIMEOUT_SECS: u64 = 90;
-/// Interval TCP keepalive agar soket pool tidak diputus diam-diam oleh NAT/router.
 const TCP_KEEPALIVE_SECS: u64 = 30;
 
-/// Client HTTP tunggal engine: satu koneksi pool HTTP/1.1 khusus per-worker,
-/// `TCP_NODELAY`, keepalive, `.no_gzip().no_deflate()`, `Accept-Encoding: identity`
-/// sebagai header default, plus connect & idle read timeout 25 detik.
-///
-/// `.http1_only()` (sejalan dengan mesin unduh multi-koneksi seperti IDM/MDM) mencegah
-/// ALPN HTTP/2 memadatkan seluruh 8–32 segmen ke dalam satu soket TCP tunggal yang rentan
-/// stall / congestion collapse bersama ketika terjadi paket hilang.
-///
-/// Semua request engine (probe, single-stream, segmen range) **wajib** dibangun lewat
-/// helper ini.
-pub fn build_client() -> Client {
+fn base_client_builder() -> reqwest::ClientBuilder {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static(ACCEPT_ENCODING_IDENTITY));
 
@@ -56,8 +37,75 @@ pub fn build_client() -> Client {
         .default_headers(default_headers)
         .connect_timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .read_timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+}
+
+/// Client HTTP tunggal engine (tanpa proxy kustom).
+pub fn build_client() -> Client {
+    base_client_builder()
         .build()
         .expect("reqwest::Client build tidak boleh gagal (konfigurasi statis)")
+}
+
+/// Bangun client HTTP dengan dukungan HTTP/HTTPS proxy, SOCKS5 (RFC 1928/1929 via
+/// [`Socks5ProxyBridge`]), dan opsi `use_system_proxy`.
+pub async fn build_client_with_proxy(
+    proxy_url: Option<&str>,
+    use_system_proxy: bool,
+) -> Result<(Client, Option<Socks5ProxyBridge>), String> {
+    let effective = proxy_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if use_system_proxy {
+                detect_system_proxy()
+            } else {
+                None
+            }
+        });
+
+    let mut builder = base_client_builder();
+    let mut bridge: Option<Socks5ProxyBridge> = None;
+
+    match effective {
+        Some(raw) => match parse_proxy_spec(&raw)? {
+            ProxySpec::Http {
+                url,
+                username,
+                password,
+            } => {
+                let mut proxy = Proxy::all(&url).map_err(|e| format!("Invalid HTTP proxy: {e}"))?;
+                if let Some(user) = username {
+                    proxy = proxy.basic_auth(&user, password.as_deref().unwrap_or(""));
+                }
+                builder = builder.proxy(proxy);
+            }
+            ProxySpec::Socks5 {
+                host,
+                port,
+                username,
+                password,
+            } => {
+                let b = Socks5ProxyBridge::start(host, port, username, password)
+                    .await
+                    .map_err(|e| format!("Failed to start SOCKS5 bridge: {e}"))?;
+                let proxy =
+                    Proxy::all(b.local_url()).map_err(|e| format!("Invalid SOCKS5 bridge URL: {e}"))?;
+                builder = builder.proxy(proxy);
+                bridge = Some(b);
+            }
+        },
+        None => {
+            if !use_system_proxy {
+                builder = builder.no_proxy();
+            }
+        }
+    }
+
+    let client = builder
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+    Ok((client, bridge))
 }
 
 /// Rangkum `reqwest::Error` berikut rantai penyebabnya (`source`) agar error transport/timeout

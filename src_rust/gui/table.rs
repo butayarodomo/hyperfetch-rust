@@ -14,6 +14,34 @@ use crate::format::{format_bytes, format_eta, format_relative_added_time, format
 use crate::models::{status, DownloadItem};
 
 use super::{icons, theme, viewmodel, widgets};
+use crate::gui::viewmodel::SortColumn;
+
+/// Aksi menu konteks klik kanan pada baris tabel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableContextAction {
+    ResumeSelected,
+    PauseSelected,
+    RefreshUrl(String),
+    Properties(String),
+    CopySha256(String),
+    OpenFile(String),
+    OpenFolder(String),
+    DeleteSelected,
+}
+
+fn sort_column_for_index(idx: usize) -> Option<SortColumn> {
+    match idx {
+        0 => Some(SortColumn::Name),
+        1 => Some(SortColumn::Size),
+        2 => Some(SortColumn::Status),
+        3 => Some(SortColumn::Progress),
+        4 => Some(SortColumn::Speed),
+        5 => Some(SortColumn::TimeLeft),
+        6 => Some(SortColumn::Parts),
+        7 => Some(SortColumn::AddedAt),
+        _ => None,
+    }
+}
 
 /// Kolom tabel `(nama, lebar_px)` (`COLUMNS[3]` = Progress, `COLUMNS[6]` = Parts).
 pub const COLUMNS: [(&str, f32); 8] = [
@@ -191,6 +219,16 @@ pub fn draw_table(
     state: &mut viewmodel::UiState,
     items: &[DownloadItem],
 ) -> Option<viewmodel::RowEvent> {
+    draw_table_interactive(ui, p, state, items).0
+}
+
+/// Render header + baris tabel queue beserta sorting kolom, multi-select, dan menu konteks klik kanan.
+pub fn draw_table_interactive(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    state: &mut viewmodel::UiState,
+    items: &[DownloadItem],
+) -> (Option<viewmodel::RowEvent>, Option<TableContextAction>) {
     const PAD: f32 = 6.0;
     let header_font = FontId::proportional(11.5);
     let cell_font = FontId::proportional(11.5);
@@ -204,8 +242,9 @@ pub fn draw_table(
     let widths = rendered_column_widths(ui.available_width(), has_scrollbar);
     let total_width: f32 = widths.iter().sum();
 
-    // ---- Header Pil ----
-    let (header_rect, _) = ui.allocate_exact_size(vec2(total_width, HEADER_HEIGHT), egui::Sense::hover());
+    // ---- Header Pil (interaktif untuk Select-All + Sort) ----
+    let (header_rect, header_resp) =
+        ui.allocate_exact_size(vec2(total_width, HEADER_HEIGHT), egui::Sense::click());
     let header_pill = header_rect.shrink2(vec2(0.0, 2.0));
     ui.painter().rect_filled(header_pill, 8.0, p.bg_header);
     ui.painter().rect_stroke(
@@ -215,21 +254,53 @@ pub fn draw_table(
         egui::StrokeKind::Inside,
     );
 
+    let all_visible_selected = !rows.is_empty()
+        && rows
+            .iter()
+            .filter_map(|&idx| items.get(idx))
+            .all(|it| state.is_selected(&it.id));
+
+    let header_click_pos = if header_resp.clicked() {
+        header_resp.interact_pointer_pos()
+    } else {
+        None
+    };
+
     let mut x = header_rect.min.x;
     for (i, (name, _)) in COLUMNS.iter().enumerate() {
-        let cell_rect = Rect::from_min_size(Pos2::new(x, header_pill.min.y), vec2(widths[i], header_pill.height()));
+        let cell_rect =
+            Rect::from_min_size(Pos2::new(x, header_pill.min.y), vec2(widths[i], header_pill.height()));
+        let cb_rect =
+            Rect::from_center_size(Pos2::new(x + 15.0, header_pill.center().y), vec2(12.0, 12.0));
+
+        if let Some(pos) = header_click_pos {
+            if cell_rect.contains(pos) {
+                if i == 0 && pos.x <= x + 26.0 {
+                    if all_visible_selected {
+                        state.clear_selection();
+                    } else {
+                        state.select_all_visible();
+                    }
+                } else if let Some(col) = sort_column_for_index(i) {
+                    state.toggle_sort(col);
+                }
+            }
+        }
+
         let text_x = if i == 0 {
-            // Checkbox outline di kolom pertama header.
-            let cb = Rect::from_center_size(Pos2::new(x + 15.0, header_pill.center().y), vec2(12.0, 12.0));
-            ui.painter().rect_stroke(
-                cb,
-                3.0,
-                Stroke::new(1.0, p.border_strong),
-                egui::StrokeKind::Inside,
-            );
+            if all_visible_selected {
+                ui.painter().rect_filled(cb_rect, 3.0, p.accent_primary);
+                icons::draw_icon(ui.painter(), cb_rect.shrink(2.0), "check", Color32::WHITE);
+            } else {
+                ui.painter().rect_stroke(
+                    cb_rect,
+                    3.0,
+                    Stroke::new(1.0, p.border_strong),
+                    egui::StrokeKind::Inside,
+                );
+            }
             x + 30.0
         } else {
-            // Pemisah vertikal halus antar kolom di header.
             ui.painter().line_segment(
                 [
                     Pos2::new(x, header_pill.center().y - 7.0),
@@ -240,24 +311,38 @@ pub fn draw_table(
             x + PAD
         };
 
+        let is_sorted = sort_column_for_index(i) == state.sort_column && state.sort_column.is_some();
         let clipped = ui.painter().with_clip_rect(cell_rect);
         clipped.text(
             Pos2::new(text_x, header_pill.center().y),
             Align2::LEFT_CENTER,
             *name,
             header_font.clone(),
-            p.text_secondary,
+            if is_sorted { p.accent_cyan } else { p.text_secondary },
         );
-        if widths[i] >= 80.0 {
+        if widths[i] >= 74.0 {
             let icon_x = (x + widths[i] - 11.0).max(text_x + 42.0);
             if icon_x + 5.0 < x + widths[i] {
-                let chev = Rect::from_center_size(Pos2::new(icon_x, header_pill.center().y), vec2(9.0, 9.0));
-                icons::draw_icon(&clipped, chev, "sort_chevrons", p.text_muted);
+                if is_sorted {
+                    let sym = if state.sort_ascending { "▲" } else { "▼" };
+                    clipped.text(
+                        Pos2::new(icon_x, header_pill.center().y),
+                        Align2::CENTER_CENTER,
+                        sym,
+                        FontId::proportional(9.5),
+                        p.accent_cyan,
+                    );
+                } else {
+                    let chev =
+                        Rect::from_center_size(Pos2::new(icon_x, header_pill.center().y), vec2(9.0, 9.0));
+                    icons::draw_icon(&clipped, chev, "sort_chevrons", p.text_muted);
+                }
             }
         }
         x += widths[i];
     }
 
+    let rows = state.visible_rows().to_vec();
     if rows.is_empty() {
         let (rect, _) = ui.allocate_exact_size(
             vec2(total_width, ui.available_height().max(ROW_HEIGHT)),
@@ -270,13 +355,15 @@ pub fn draw_table(
             FontId::proportional(13.0),
             p.text_muted,
         );
-        return None;
+        return (None, None);
     }
 
     let now_ms = (ui.input(|i| i.time) * 1000.0) as u64;
     let time_secs = ui.input(|i| i.time);
+    let (ctrl_held, shift_held) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
     let mut any_verifying = false;
     let mut event: Option<viewmodel::RowEvent> = None;
+    let mut ctx_action: Option<TableContextAction> = None;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
@@ -287,7 +374,7 @@ pub fn draw_table(
                 let item = &items[idx];
 
                 let (rect, resp) = ui.allocate_exact_size(vec2(total_width, ROW_HEIGHT), egui::Sense::click());
-                let selected = state.selected_row() == Some(idx);
+                let selected = state.is_selected(&item.id) || state.selected_row() == Some(idx);
                 let pill_rect = rect.shrink2(vec2(0.0, 2.0));
 
                 let fill = if selected {
@@ -321,8 +408,71 @@ pub fn draw_table(
                 }
 
                 if resp.clicked() {
-                    event = Some(state.on_click(row, now_ms, 500));
+                    let clicked_checkbox = resp
+                        .interact_pointer_pos()
+                        .is_some_and(|pos| pos.x <= rect.min.x + 26.0);
+                    if clicked_checkbox {
+                        state.toggle_row_checkbox(row);
+                        event = Some(viewmodel::RowEvent::Selected);
+                    } else {
+                        event = Some(state.on_click_with_modifiers(
+                            row,
+                            ctrl_held,
+                            shift_held,
+                            now_ms,
+                            500,
+                        ));
+                    }
                 }
+                if resp.secondary_clicked() && !state.is_selected(&item.id) {
+                    let _ = state.on_click(row, now_ms, 500);
+                }
+
+                let item_id = item.id.clone();
+                let item_status = item.status.clone();
+                let item_sha = item.sha256.clone().unwrap_or_default();
+                let item_path = item.save_path.clone();
+                let can_refresh = item_status == status::PAUSED || item_status == status::ERROR;
+                resp.context_menu(|ui| {
+                    if ui.button("Resume").clicked() {
+                        ctx_action = Some(TableContextAction::ResumeSelected);
+                        ui.close();
+                    }
+                    if ui.button("Pause").clicked() {
+                        ctx_action = Some(TableContextAction::PauseSelected);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(can_refresh, egui::Button::new("Refresh Download Address"))
+                        .clicked()
+                    {
+                        ctx_action = Some(TableContextAction::RefreshUrl(item_id.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Properties").clicked() {
+                        ctx_action = Some(TableContextAction::Properties(item_id.clone()));
+                        ui.close();
+                    }
+                    if !item_sha.is_empty() && ui.button("Copy SHA-256").clicked() {
+                        ctx_action = Some(TableContextAction::CopySha256(item_sha.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Open File").clicked() {
+                        ctx_action = Some(TableContextAction::OpenFile(item_path.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Open Folder").clicked() {
+                        ctx_action = Some(TableContextAction::OpenFolder(item_path.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Remove / Delete").clicked() {
+                        ctx_action = Some(TableContextAction::DeleteSelected);
+                        ui.close();
+                    }
+                });
 
                 let cells = cell_texts(item);
                 let mut cx = rect.min.x;
@@ -497,5 +647,5 @@ pub fn draw_table(
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
     }
 
-    event
+    (event, ctx_action)
 }

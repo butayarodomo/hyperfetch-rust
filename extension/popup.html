@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Hyperfetch</title>
+  <style>
+    :root {
+      --bg-canvas: #13141a;
+      --bg-surface: #191b22;
+      --bg-elevated: #262934;
+      --border: #2e323e;
+      --text-main: #eef0f6;
+      --text-sec: #b0b6c4;
+      --text-muted: #767c8c;
+      --accent: #7c72f6;
+      --accent-sky: #56a8f5;
+      --success: #34c759;
+    }
+    * { box-sizing: border-box; }
+    body {
+      width: 380px;
+      margin: 0;
+      padding: 12px;
+      background: var(--bg-canvas);
+      color: var(--text-main);
+      font-family: "Segoe UI", system-ui, sans-serif;
+      font-size: 12px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13.5px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); }
+    .dot.online { background: var(--success); }
+    .dot.offline { background: #ef4444; }
+    #statusText {
+      color: var(--text-sec); font-size: 11px; background: var(--bg-elevated);
+      border: 1px solid var(--border); border-radius: 999px; padding: 3px 9px;
+    }
+    label.field { display: flex; justify-content: space-between; align-items: center; color: var(--text-sec); margin-bottom: 6px; font-size: 11.5px; font-weight: 600; }
+    input[type="text"], textarea {
+      width: 100%; background: var(--bg-canvas); border: 1px solid var(--border);
+      color: var(--text-main); border-radius: 9px; padding: 8px 10px; font-size: 11.5px;
+      margin-bottom: 8px; font-family: inherit;
+    }
+    input[type="text"]:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent-sky); border-color: var(--accent-sky); }
+    button {
+      width: 100%; background: linear-gradient(90deg, rgba(86, 168, 245, 0.35), rgba(163, 103, 247, 0.35));
+      color: var(--text-main); border: 1px solid #8a78f6; border-radius: 14px;
+      padding: 7px 10px; font-weight: 600; font-size: 11.5px; cursor: pointer;
+    }
+    button:hover { filter: brightness(1.08); }
+    button.ghost { background: var(--bg-elevated); color: var(--text-sec); border: 1px solid var(--border); }
+    button.mini { width: auto; padding: 3px 8px; border-radius: 7px; font-size: 10.5px; }
+    .row {
+      display: flex; align-items: center; justify-content: space-between;
+      background: var(--bg-surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 9px 12px; margin-bottom: 10px;
+    }
+    .section {
+      background: var(--bg-surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 10px 12px; margin-bottom: 10px;
+    }
+    .list-box {
+      max-height: 112px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px;
+      margin-top: 4px;
+    }
+    .list-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      background: var(--bg-elevated); border: 1px solid var(--border);
+      border-radius: 8px; padding: 5px 8px; font-size: 11px;
+    }
+    .list-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+    .list-meta { color: var(--text-muted); font-size: 10px; white-space: nowrap; }
+    .btn-row { display: flex; gap: 6px; margin-top: 6px; }
+    .tabs { display: flex; gap: 4px; margin-bottom: 10px; }
+    .tab-btn { flex: 1; border-radius: 9px; padding: 6px 4px; font-size: 11px; background: var(--bg-surface); border: 1px solid var(--border); color: var(--text-sec); }
+    .tab-btn.active { border-color: var(--accent-sky); color: var(--text-main); background: var(--bg-elevated); }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    #msg { color: var(--text-muted); font-size: 11px; min-height: 16px; padding: 0 4px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <img src="icons/icon32.png" width="22" height="22" alt="Hyperfetch" style="border-radius:6px">
+      <span class="dot" id="statusDot"></span>
+      <span>Hyperfetch</span>
+    </div>
+    <span id="statusText">checking</span>
+  </header>
+
+  <label class="row" for="chkEnabled" style="cursor:pointer">
+    <span>Capture browser downloads (Alt+Click bypasses)</span>
+    <input type="checkbox" id="chkEnabled" checked>
+  </label>
+
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="main">Capture</button>
+    <button class="tab-btn" data-tab="queue">Queue</button>
+    <button class="tab-btn" data-tab="media">Media <span id="mediaCountBadge"></span></button>
+    <button class="tab-btn" data-tab="grab">Batch Grab</button>
+  </div>
+
+  <div id="panel-main" class="panel active">
+    <div class="section">
+      <label class="field">Send a URL straight to the accelerator</label>
+      <input type="text" id="txtUrl" placeholder="https://example.com/file.zip">
+      <button id="btnSend">Download with Hyperfetch</button>
+    </div>
+
+    <div class="section">
+      <label class="field">Intercepted file types</label>
+      <textarea id="txtExts" rows="2"></textarea>
+      <button class="ghost" id="btnSaveExts">Save file types</button>
+    </div>
+
+    <div class="section">
+      <label class="field">Excluded domains (bypass capture)</label>
+      <textarea id="txtExcluded" rows="2" placeholder="web.telegram.org web.whatsapp.com"></textarea>
+      <button class="ghost" id="btnSaveExcluded">Save excluded domains</button>
+    </div>
+  </div>
+
+  <div id="panel-queue" class="panel">
+    <div class="section">
+      <label class="field">
+        <span>Live Queue</span>
+        <span class="btn-row" style="margin-top:0">
+          <button class="ghost mini" id="btnQueueStart">Start</button>
+          <button class="ghost mini" id="btnQueuePause">Pause</button>
+        </span>
+      </label>
+      <div id="queueList" class="list-box"><div class="list-meta">Loading queue...</div></div>
+    </div>
+  </div>
+
+  <div id="panel-media" class="panel">
+    <div class="section">
+      <label class="field">
+        <span>Sniffed Streams &amp; Media (Active Tab)</span>
+        <button class="ghost mini" id="btnRefreshMedia">Refresh</button>
+      </label>
+      <div id="mediaList" class="list-box"><div class="list-meta">No media captured in this tab yet.</div></div>
+    </div>
+  </div>
+
+  <div id="panel-grab" class="panel">
+    <div class="section">
+      <label class="field">
+        <span>Batch Link Grabber</span>
+        <button class="ghost mini" id="btnGrabLinks">Scan Page</button>
+      </label>
+      <div id="grabList" class="list-box"><div class="list-meta">Click Scan Page to collect downloadable links.</div></div>
+      <div class="btn-row">
+        <button id="btnQueueBatch">Queue Selected</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="msg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

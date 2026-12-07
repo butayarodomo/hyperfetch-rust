@@ -692,6 +692,7 @@ mod win32 {
             ));
         }
         let pixels = bytes / 4;
+        let pixels = (side as usize) * (side as usize);
         let side = (pixels as f64).sqrt().round() as u32;
         if (side as usize) * (side as usize) != pixels {
             return Err(io::Error::new(
@@ -702,30 +703,73 @@ mod win32 {
         Ok(side)
     }
 
-    /// RGBA → HICON lewat DIB 32bpp. Alfa di-premultiply karena shell mengharapkan kanal
-    /// 32-bit premultiplied; mask monokrom nol berarti "pakai warna".
-    unsafe fn create_icon(rgba: &[u8], side: u32) -> io::Result<HICON> {
+    struct OwnedBitmap(HBITMAP);
+    impl Drop for OwnedBitmap {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(self.0.into());
+                }
+            }
+        }
+    }
+
+    struct OwnedIcon(HICON);
+    impl Drop for OwnedIcon {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DestroyIcon(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedMenu(HMENU);
+    impl Drop for OwnedMenu {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DestroyMenu(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedWindow(HWND);
+    impl Drop for OwnedWindow {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    /// RGBA → HICON lewat DIB 32bpp dengan guard RAII `OwnedBitmap` (anti GDI leak).
+    unsafe fn create_icon(rgba: &[u8], side: u32) -> io::Result<OwnedIcon> {
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = side as i32;
-        // Tinggi negatif = baris atas dulu (top-down), sama dengan urutan RGBA.
         info.bmiHeader.biHeight = -(side as i32);
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB.0;
 
         let mut bits: *mut c_void = null_mut();
-        let color = CreateDIBSection(
-            Some(HDC::default()),
-            &info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            Some(HANDLE::default()),
-            0,
-        )
-        .map_err(|err| api_error("CreateDIBSection", err))?;
+        let color = OwnedBitmap(
+            CreateDIBSection(
+                Some(HDC::default()),
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                Some(HANDLE::default()),
+                0,
+            )
+            .map_err(|err| api_error("CreateDIBSection", err))?,
+        );
         if bits.is_null() {
-            let _ = DeleteObject(color.into());
             return Err(io::Error::new(
                 io::ErrorKind::Other,
                 "tray: CreateDIBSection tidak memberi pointer piksel",
@@ -749,19 +793,16 @@ mod win32 {
             dst[src + 3] = a as u8;
         }
 
-        // Mask monokrom 1bpp (width padded ke kelipatan 16 bit per baris): semua 0 agar shell
-        // memakai kanal alpha penuh dari DIB 32bpp premultiplied, bukan memori tak terinisialisasi.
         let stride_bytes = ((side as usize + 15) / 16) * 2;
         let zero_mask = vec![0u8; stride_bytes * (side as usize)];
-        let mask = CreateBitmap(
+        let mask = OwnedBitmap(CreateBitmap(
             side as i32,
             side as i32,
             1,
             1,
             Some(zero_mask.as_ptr() as *const c_void),
-        );
-        if mask.is_invalid() {
-            let _ = DeleteObject(color.into());
+        ));
+        if mask.0.is_invalid() {
             return Err(last_error("CreateBitmap(mask)"));
         }
 
@@ -769,13 +810,11 @@ mod win32 {
             fIcon: windows::core::BOOL(1),
             xHotspot: 0,
             yHotspot: 0,
-            hbmMask: mask,
-            hbmColor: color,
+            hbmMask: mask.0,
+            hbmColor: color.0,
         };
-        let icon = CreateIconIndirect(&icon_info);
-        let _ = DeleteObject(color.into());
-        let _ = DeleteObject(mask.into());
-        icon.map_err(|err| api_error("CreateIconIndirect", err))
+        let icon = CreateIconIndirect(&icon_info).map_err(|err| api_error("CreateIconIndirect", err))?;
+        Ok(OwnedIcon(icon))
     }
 
     pub(super) fn set_tooltip(text: &str) -> io::Result<()> {
@@ -884,18 +923,17 @@ mod win32 {
 
     unsafe fn show_menu(hwnd: HWND) {
         let menu = match CreatePopupMenu() {
-            Ok(menu) => menu,
+            Ok(menu) => OwnedMenu(menu),
             Err(_) => return,
         };
-        append_entries(menu, &menu_entries());
+        append_entries(menu.0, &menu_entries());
 
         let mut point = POINT::default();
         let _ = GetCursorPos(&mut point);
-        // Wajib: tanpa foreground, menu tidak tertutup saat user klik di luar.
         let _ = SetForegroundWindow(hwnd);
 
         let selected = TrackPopupMenu(
-            menu,
+            menu.0,
             TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
             point.x,
             point.y,
@@ -903,11 +941,8 @@ mod win32 {
             hwnd,
             None,
         );
-        // Pesan WM_NULL setelah menu ditutup (anjuran dokumentasi TrackPopupMenu).
         let _ = PostMessageW(Some(hwnd), 0, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
 
-        // Dengan TPM_RETURNCMD hasilnya adalah id item; 0 berarti menu dibatalkan.
         if let Some(command) = command_for_id(selected.0 as u32) {
             send_command(command);
         }
@@ -987,23 +1022,27 @@ mod win32 {
 
         // Jendela tool top-level tersembunyi (tanpa WS_VISIBLE): tidak muncul di taskbar/Alt+Tab
         // tetapi tetap menerima broadcast top-level `TaskbarCreated` dan FindWindowW.
-        let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            PCWSTR(class_name.as_ptr()),
-            PCWSTR(window_name.as_ptr()),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            Some(HMENU::default()),
-            Some(HINSTANCE(instance.0)),
-            None,
-        )
-        .map_err(|err| api_error("CreateWindowExW", err))?;
+        let hwnd_guard = OwnedWindow(
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(window_name.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                Some(HMENU::default()),
+                Some(HINSTANCE(instance.0)),
+                None,
+            )
+            .map_err(|err| api_error("CreateWindowExW", err))?,
+        );
+        let hwnd = hwnd_guard.0;
 
-        let icon = create_icon(&icon_rgba, side)?;
+        let icon_guard = create_icon(&icon_rgba, side)?;
+        let icon = icon_guard.0;
         TRAY_HICON.store(icon.0 as isize, Ordering::Release);
 
         let initial_tip = tooltip_text_detailed(DEFAULT_APP_NAME, 0, 0.0, port);
@@ -1029,8 +1068,6 @@ mod win32 {
             if let Ok(mut guard) = LAST_TOOLTIP.lock() {
                 *guard = None;
             }
-            let _ = DestroyIcon(icon);
-            let _ = DestroyWindow(hwnd);
             let code = GetLastError();
             return Err(io::Error::new(
                 io::ErrorKind::Other,
@@ -1060,8 +1097,8 @@ mod win32 {
 
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
         TRAY_HICON.store(0, Ordering::Release);
-        let _ = DestroyIcon(icon);
-        let _ = DestroyWindow(hwnd);
+        drop(icon_guard);
+        drop(hwnd_guard);
         if let Ok(mut guard) = TRAY_SENDER.lock() {
             *guard = None;
         }

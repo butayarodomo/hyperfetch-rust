@@ -12,7 +12,7 @@
 //! pada permintaan segmen sungguhan). Kegagalan probe (416/400/405/koneksi) BUKAN error:
 //! run lanjut sebagai satu koneksi.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -515,19 +515,69 @@ pub fn format_server_location(
     }
 }
 
-static GEO_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+/// Batas atas entri cache GeoIP agar memori selalu terikat (maks 512 entri).
+pub const MAX_GEO_CACHE_ENTRIES: usize = 512;
 
-/// Lookup kota + negara untuk IP publik (di-cache per proses, timeout 900 ms).
+struct BoundedGeoCache {
+    map: HashMap<String, Option<String>>,
+    order: VecDeque<String>,
+}
+
+impl BoundedGeoCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(64),
+            order: VecDeque::with_capacity(64),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Option<String>> {
+        let val = self.map.get(key).cloned()?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+        Some(val)
+    }
+
+    fn peek(&self, key: &str) -> Option<Option<String>> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, val: Option<String>) {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            self.map.insert(key, val);
+            return;
+        }
+        while self.map.len() >= MAX_GEO_CACHE_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+}
+
+static GEO_CACHE: OnceLock<Mutex<BoundedGeoCache>> = OnceLock::new();
+
+/// Lookup kota + negara untuk IP publik (di-cache per proses maks 512 entri, timeout 900 ms).
 pub async fn lookup_geo_location(client: &Client, ip_str: &str) -> Option<String> {
     let trimmed = ip_str.trim();
     if !is_public_ip(trimmed) {
         return None;
     }
 
-    let cache = GEO_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
+    let cache = GEO_CACHE.get_or_init(|| Mutex::new(BoundedGeoCache::new()));
+    if let Ok(mut guard) = cache.lock() {
         if let Some(cached) = guard.get(trimmed) {
-            return cached.clone();
+            return cached;
         }
     }
 
@@ -574,5 +624,21 @@ pub async fn lookup_geo_location(client: &Client, ip_str: &str) -> Option<String
 /// Cek sinkron cache GeoIP yang sudah selesai di background tanpa melakukan request baru.
 pub fn cached_geo_location(ip_str: &str) -> Option<String> {
     let cache = GEO_CACHE.get()?;
-    cache.lock().ok()?.get(ip_str.trim()).cloned().flatten()
+    cache.lock().ok()?.peek(ip_str.trim()).flatten()
+}
+
+/// Helper uji untuk memasukkan entri GeoIP ke cache terikat.
+pub fn geo_cache_insert_for_test(ip: &str, loc: Option<String>) {
+    let cache = GEO_CACHE.get_or_init(|| Mutex::new(BoundedGeoCache::new()));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(ip.trim().to_string(), loc);
+    }
+}
+
+/// Jumlah entri cache GeoIP saat ini (selalu `<= MAX_GEO_CACHE_ENTRIES`).
+pub fn geo_cache_len() -> usize {
+    GEO_CACHE
+        .get()
+        .and_then(|c| c.lock().ok().map(|g| g.map.len()))
+        .unwrap_or(0)
 }

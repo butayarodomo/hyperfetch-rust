@@ -21,19 +21,25 @@ use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, IF_RANGE, LOCATION, RANGE};
 use reqwest::Client;
-use tokio::sync::{mpsc::UnboundedSender, watch};
+use tokio::sync::{
+    mpsc::{Sender, UnboundedSender},
+    watch,
+};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 use crate::engine::error::{is_retryable, is_timeout, parse_retry_after_seconds, rate_limit_status, wait_before_retry, EngineError, HttpStatusError};
-use crate::engine::http::{build_client, ACCEPT_ENCODING_IDENTITY};
+use crate::engine::http::{build_client_with_proxy, ACCEPT_ENCODING_IDENTITY};
 use crate::engine::plan;
 use crate::engine::probe::{self, ProbeResult};
 use crate::format;
 use crate::integrity::{DiskGuard, Durability, FileHasher, HashAlgorithmKind, HashExpectation, ServerDigest};
-use crate::limiter::{Cancelled, GlobalSpeedLimiter};
+use crate::limiter::{Cancelled, GlobalSpeedLimiter, TokenBucketLimiter};
 use crate::models::{status, DownloadItem, SegmentState};
 use crate::pe;
+use crate::resolvers::{self, ResolveContext, ResolverRegistry};
 use crate::storage::StorageManager;
+use crate::streaming;
 
 /// Percobaan maksimum satu body single-stream (paritas C# `maxAttempts = 6`).
 const MAX_ATTEMPTS: u32 = 6;
@@ -394,31 +400,352 @@ enum Attempt {
     Cancelled,
 }
 
+/// Opsi runtime tambahan untuk [`DownloadRunner`].
+#[derive(Clone, Debug)]
+pub struct RunnerOptions {
+    pub proxy_url: Option<String>,
+    pub use_system_proxy: bool,
+    pub item_limiter: Option<Arc<TokenBucketLimiter>>,
+    pub host_limiter: Option<Arc<TokenBucketLimiter>>,
+    pub gofile_api_base: String,
+    pub gofile_token: Option<String>,
+    pub gofile_wt_salt: String,
+    pub yt_dlp_fallback: bool,
+}
+
+impl Default for RunnerOptions {
+    fn default() -> Self {
+        Self {
+            proxy_url: None,
+            use_system_proxy: false,
+            item_limiter: None,
+            host_limiter: None,
+            gofile_api_base: resolvers::DEFAULT_GOFILE_API_BASE.to_string(),
+            gofile_token: None,
+            gofile_wt_salt: resolvers::DEFAULT_GOFILE_WT_SALT.to_string(),
+            yt_dlp_fallback: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ProgressTx {
+    Unbounded(UnboundedSender<DownloadItem>),
+    Bounded(Sender<DownloadItem>),
+}
+
+impl ProgressTx {
+    fn send(&self, item: DownloadItem) {
+        match self {
+            ProgressTx::Unbounded(tx) => {
+                let _ = tx.send(item);
+            }
+            ProgressTx::Bounded(tx) => {
+                let _ = tx.try_send(item);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Limiters {
+    item: Option<Arc<TokenBucketLimiter>>,
+    host: Option<Arc<TokenBucketLimiter>>,
+}
+
+impl Limiters {
+    fn any_active(&self) -> bool {
+        GlobalSpeedLimiter::limit_kbps() > 0
+            || self.item.as_ref().is_some_and(|l| l.limit_kbps() > 0)
+            || self.host.as_ref().is_some_and(|l| l.limit_kbps() > 0)
+    }
+
+    async fn throttle_watch(
+        &self,
+        bytes: usize,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<(), Cancelled> {
+        GlobalSpeedLimiter::throttle(bytes, cancel).await?;
+        if let Some(lim) = &self.item {
+            lim.throttle_watch(bytes, cancel).await?;
+        }
+        if let Some(lim) = &self.host {
+            lim.throttle_watch(bytes, cancel).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Runner satu item unduhan. API dipakai Task 14/15.
 pub struct DownloadRunner {
     item: DownloadItem,
     dir: PathBuf,
-    tx: UnboundedSender<DownloadItem>,
+    tx: ProgressTx,
+    opts: RunnerOptions,
 }
 
 impl DownloadRunner {
     /// Buat runner untuk satu item; `dir` = direktori tujuan default bila
     /// `item.save_path` belum diisi, `tx` = kanal update progres.
     pub fn new(item: DownloadItem, dir: PathBuf, tx: UnboundedSender<DownloadItem>) -> Self {
-        Self { item, dir, tx }
+        Self {
+            item,
+            dir,
+            tx: ProgressTx::Unbounded(tx),
+            opts: RunnerOptions::default(),
+        }
     }
 
-    /// Jalankan unduhan sampai `Completed`/`Error`/`Paused`, lalu kembalikan item akhir.
-    pub async fn run(mut self, cancel: watch::Receiver<bool>) -> DownloadItem {
-        let client = build_client();
-        let storage = StorageManager::with_base(&self.dir);
+    /// Buat runner dengan kanal bounded + [`RunnerOptions`] (dipakai `DownloadManager` v1.4.0).
+    pub fn new_bounded(
+        item: DownloadItem,
+        dir: PathBuf,
+        tx: Sender<DownloadItem>,
+        opts: RunnerOptions,
+    ) -> Self {
+        Self {
+            item,
+            dir,
+            tx: ProgressTx::Bounded(tx),
+            opts,
+        }
+    }
 
+    /// Pasang opsi runner (proxy, limiter, Gofile/yt-dlp).
+    pub fn with_options(mut self, opts: RunnerOptions) -> Self {
+        self.opts = opts;
+        self
+    }
+
+    /// Jalankan unduhan memakai `watch::Receiver<bool>` (kompatibel dengan API lama).
+    pub async fn run(self, cancel: watch::Receiver<bool>) -> DownloadItem {
+        let token = CancellationToken::new();
+        let bridge_token = token.clone();
+        let mut rx = cancel.clone();
+        if *rx.borrow() {
+            bridge_token.cancel();
+        }
+        let bridge = tokio::spawn(async move {
+            loop {
+                if *rx.borrow() {
+                    bridge_token.cancel();
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let result = self.run_with_token(token).await;
+        bridge.abort();
+        let _ = bridge.await;
+        result
+    }
+
+    /// Jalankan unduhan sampai `Completed`/`Error`/`Paused` dengan [`CancellationToken`].
+    pub async fn run_with_token(mut self, cancel_token: CancellationToken) -> DownloadItem {
+        let (cancel_tx, cancel_rx) = watch::channel(cancel_token.is_cancelled());
+        let cancel_bridge_tok = cancel_token.clone();
+        let cancel_bridge = tokio::spawn(async move {
+            cancel_bridge_tok.cancelled().await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let out = self.run_inner(cancel_token, cancel_rx).await;
+        cancel_bridge.abort();
+        let _ = cancel_bridge.await;
+        out
+    }
+
+    async fn run_inner(
+        &mut self,
+        cancel_token: CancellationToken,
+        cancel: watch::Receiver<bool>,
+    ) -> DownloadItem {
+        let storage = StorageManager::with_base(&self.dir);
+        let limiters = Limiters {
+            item: self.opts.item_limiter.clone(),
+            host: self.opts.host_limiter.clone(),
+        };
+
+        let (client, socks_bridge) = match build_client_with_proxy(
+            self.opts.proxy_url.as_deref(),
+            self.opts.use_system_proxy,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.item.status = status::ERROR.into();
+                self.item.error_message = Some(err);
+                storage.save_item_meta(&self.item);
+                send_update(&self.tx, &self.item);
+                return self.item.clone();
+            }
+        };
+
+        let result = self
+            .run_with_client(&client, &storage, &limiters, cancel_token, &cancel)
+            .await;
+
+        if let Some(bridge) = socks_bridge {
+            bridge.shutdown().await;
+        }
+        result
+    }
+
+    async fn try_refresh_gofile_link(&mut self, client: &Client, cancel: &CancellationToken) -> bool {
+        let Some(share_url) = self.item.source_share_url.clone() else {
+            return false;
+        };
+        if !resolvers::is_gofile_share_url(&share_url) {
+            return false;
+        }
+        let mut ctx = ResolveContext::new(client.clone(), self.dir.clone());
+        ctx.gofile_api_base = self.opts.gofile_api_base.clone();
+        ctx.gofile_token = self.opts.gofile_token.clone();
+        ctx.gofile_wt_salt = self.opts.gofile_wt_salt.clone();
+        ctx.cancel = cancel.clone();
+
+        let Ok(resolved) = ResolverRegistry::default_registry().resolve(&share_url, &ctx).await else {
+            return false;
+        };
+        let target_name = self
+            .item
+            .share_item_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.item.file_name);
+        let picked = resolved
+            .files
+            .iter()
+            .find(|f| f.name == target_name || f.display_name() == target_name)
+            .or_else(|| resolved.files.first());
+        let Some(file) = picked else {
+            return false;
+        };
+
+        self.item.url = file.direct_url.clone();
+        for (k, v) in &file.headers {
+            self.item.set_header(k, v);
+        }
+        self.item.etag = None;
+        self.item.last_modified = None;
+        true
+    }
+
+    async fn run_with_client(
+        &mut self,
+        client: &Client,
+        storage: &StorageManager,
+        limiters: &Limiters,
+        cancel_token: CancellationToken,
+        cancel: &watch::Receiver<bool>,
+    ) -> DownloadItem {
         self.item.status = status::CONNECTING.into();
         self.item.error_message = None;
         send_update(&self.tx, &self.item);
 
-        let probe_result = match probe::probe(
-            &client,
+        // Migrate pre-v1.4.0 partial file at final save_path to .hfpart if needed.
+        if self.item.use_temp_part_file && !self.item.save_path.is_empty() {
+            let work = self.item.working_file_path();
+            if !Path::new(&work).exists()
+                && Path::new(&self.item.save_path).exists()
+                && !self.item.segments.is_empty()
+            {
+                let _ = std::fs::rename(&self.item.save_path, &work);
+            }
+        }
+
+        // Native HLS (.m3u8) streaming path.
+        if streaming::is_hls_url(&self.item.url) {
+            let tx = self.tx.clone();
+            let mut on_prog = |it: &DownloadItem| send_update(&tx, it);
+            let done = streaming::download_hls_stream(
+                client,
+                self.item.clone(),
+                &self.dir,
+                cancel_token,
+                limiters.item.clone(),
+                limiters.host.clone(),
+                &mut on_prog,
+            )
+            .await;
+            self.item = done.clone();
+            send_update(&self.tx, &self.item);
+            return done;
+        }
+
+        // Resolve share pages (Gofile / Pixeldrain / Google Drive / MediaFire / GitHub / HuggingFace)
+        // when starting fresh; multi-file shares fall back to the first file if resolved directly here.
+        let registry = ResolverRegistry::default_registry();
+        if self.item.downloaded_bytes == 0 && registry.can_resolve(&self.item.url) {
+            let original = self.item.url.clone();
+            let mut ctx = ResolveContext::new(client.clone(), self.dir.clone());
+            ctx.gofile_api_base = self.opts.gofile_api_base.clone();
+            ctx.gofile_token = self.opts.gofile_token.clone();
+            ctx.gofile_wt_salt = self.opts.gofile_wt_salt.clone();
+            ctx.cancel = cancel_token.clone();
+            match registry.resolve(&original, &ctx).await {
+                Ok(res) if !res.files.is_empty() => {
+                    let chosen = res.files[0].clone();
+                    self.item.source_share_url = Some(original);
+                    self.item.share_item_name = Some(chosen.name.clone());
+                    self.item.url = chosen.direct_url.clone();
+                    if self.item.file_name.is_empty() || self.item.file_name == "download.bin" {
+                        let clean_name = format::sanitize_file_name(&chosen.name);
+                        self.item.file_name = clean_name.clone();
+                        self.item.category = format::category_of(&clean_name).to_string();
+                        if !self.item.save_path.is_empty() {
+                            if let Some(parent) = Path::new(&self.item.save_path).parent() {
+                                let cand = parent.join(&clean_name);
+                                let unique = format::ensure_unique_path(
+                                    &cand,
+                                    Some(Path::new(&self.item.save_path)),
+                                );
+                                self.item.save_path = unique.to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                    if chosen.size > 0 && self.item.total_bytes <= 0 {
+                        self.item.total_bytes = chosen.size;
+                    }
+                    if self
+                        .item
+                        .expected_hash
+                        .as_deref()
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true)
+                    {
+                        if let Some(h) = &chosen.expected_hash {
+                            self.item.expected_hash = Some(h.clone());
+                            self.item.expected_hash_source = Some("server".to_string());
+                        }
+                    }
+                    for (k, v) in &chosen.headers {
+                        self.item.set_header(k, v);
+                    }
+                    storage.save_item_meta(&self.item);
+                }
+                Ok(_) => {
+                    self.item.status = status::ERROR.into();
+                    self.item.error_message = Some("Share link contains no downloadable files.".to_string());
+                    storage.save_item_meta(&self.item);
+                    send_update(&self.tx, &self.item);
+                    return self.item.clone();
+                }
+                Err(e) => {
+                    self.item.status = status::ERROR.into();
+                    self.item.error_message = Some(e);
+                    storage.save_item_meta(&self.item);
+                    send_update(&self.tx, &self.item);
+                    return self.item.clone();
+                }
+            }
+        }
+
+        let mut probe_result = match probe::probe(
+            client,
             &self.item.url,
             &self.item.headers,
             PROBE_ATTEMPTS,
@@ -431,15 +758,64 @@ impl DownloadRunner {
                 self.item.error_message = Some(e.to_string());
                 storage.save_item_meta(&self.item);
                 send_update(&self.tx, &self.item);
-                return self.item;
+                return self.item.clone();
             }
         };
+
+        // Auto-refresh expired Gofile direct link on resume if server rejects with 401/403/404/410
+        // and we already have downloaded_bytes > 0.
+        if self.item.downloaded_bytes > 0
+            && matches!(probe_result.status, 401 | 403 | 404 | 410)
+            && self.try_refresh_gofile_link(client, &cancel_token).await
+        {
+            if let Ok(r2) = probe::probe(
+                client,
+                &self.item.url,
+                &self.item.headers,
+                PROBE_ATTEMPTS,
+            )
+            .await
+            {
+                probe_result = r2;
+            }
+        }
+
+        // Optional yt-dlp fallback for video pages when enabled.
+        if self.opts.yt_dlp_fallback
+            && (streaming::is_video_page_url(&self.item.url)
+                || (probe_result.status >= 400 && streaming::is_video_page_url(&self.item.url)))
+        {
+            let out_dir = Path::new(&self.item.save_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(&self.dir);
+            if let Ok(path) = streaming::download_with_yt_dlp(
+                &self.item.url,
+                out_dir,
+                self.opts.proxy_url.as_deref(),
+                cancel_token.clone(),
+            )
+            .await
+            {
+                self.item.save_path = path.to_string_lossy().into_owned();
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    self.item.file_name = name.to_string();
+                }
+                let sz = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+                self.item.total_bytes = sz;
+                self.item.downloaded_bytes = sz;
+                self.item.sha256 =
+                    FileHasher::compute_hex(&path, HashAlgorithmKind::Sha256).ok();
+                self.item.status = status::COMPLETED.into();
+                self.item.completed_at = Some(now_stamp());
+                storage.delete_item_meta(&self.item);
+                send_update(&self.tx, &self.item);
+                return self.item.clone();
+            }
+        }
+
         apply_probe(&mut self.item, &probe_result, &self.dir);
 
-        // Probe menabrak error klien permanen (401/403/404/410) tanpa ukuran yang bisa
-        // dipanen: transfer tidak akan berhasil, jadi jangan buang satu permintaan lagi
-        // (paritas `IsRetryable` C# — error klien tidak diretry). Pesan memakai status
-        // aslinya supaya pengguna melihat "403"/"404".
         if probe_result.total_bytes.is_none()
             && matches!(probe_result.status, 401 | 403 | 404 | 410)
         {
@@ -453,16 +829,14 @@ impl DownloadRunner {
             self.item.speed_bps = 0.0;
             storage.save_item_meta(&self.item);
             send_update(&self.tx, &self.item);
-            return self.item;
+            return self.item.clone();
         }
 
-        // Rencana multi-segmen basi dibuang ketika server tidak menghormati range.
         if !self.item.supports_range && self.item.segments.len() > 1 {
             self.item.segments.clear();
             self.item.downloaded_bytes = 0;
         }
 
-        // Tolak transfer yang tak muat disk sebelum satu byte pun ditulis.
         if self.item.segments.is_empty() && self.item.total_bytes > 0 {
             let disk_dir = Path::new(&self.item.save_path)
                 .parent()
@@ -474,12 +848,12 @@ impl DownloadRunner {
                 self.item.speed_bps = 0.0;
                 storage.save_item_meta(&self.item);
                 send_update(&self.tx, &self.item);
-                return self.item;
+                return self.item.clone();
             }
         }
 
-        // Jalur segmented (Task 14): server terbukti menghormati byte range dan ukuran
-        // diketahui tanpa content-coding — worker paralel menggantikan satu koneksi.
+        let work_path = self.item.working_file_path();
+
         if self.item.supports_range
             && self.item.total_bytes > 0
             && probe_result.content_coding.is_none()
@@ -487,7 +861,7 @@ impl DownloadRunner {
             let effective = effective_connections(self.item.max_connections);
             if self.item.segments.is_empty() {
                 prepare_segmented_plan(&mut self.item, effective);
-            } else if !plan::is_plan_coherent(&self.item, file_len(&self.item.save_path)) {
+            } else if !plan::is_plan_coherent(&self.item, file_len(&work_path)) {
                 self.item.segments.clear();
                 self.item.downloaded_bytes = 0;
                 self.item.restart_reason = Some(
@@ -496,10 +870,8 @@ impl DownloadRunner {
                 );
                 prepare_segmented_plan(&mut self.item, effective);
             } else {
-                match verify_resume_overlap(&client, &self.item, &cancel).await {
+                match verify_resume_overlap(client, &self.item, cancel).await {
                     OverlapVerdict::Verified => {}
-                    // Tidak ada bukti apa pun (jaringan gagal saat spot-check). Progres
-                    // dipertahankan; pengguna menekan Resume dan pengecekan diulang.
                     OverlapVerdict::Unverifiable => {
                         self.item.status = status::ERROR.into();
                         self.item.error_message = Some(
@@ -509,12 +881,8 @@ impl DownloadRunner {
                         self.item.speed_bps = 0.0;
                         storage.save_item_meta(&self.item);
                         send_update(&self.tx, &self.item);
-                        return self.item;
+                        return self.item.clone();
                     }
-                    // Plan koheren tapi byte di disk berasal dari file lain (URL menyajikan
-                    // build baru, tautan bertanda tangan menunjuk tempat lain): menulis sisa
-                    // file baru setelah kepala lama menghasilkan file rusak yang tampak masuk
-                    // akal. Buang plan dan mulai dari byte 0.
                     OverlapVerdict::Mismatch => {
                         self.item.segments.clear();
                         self.item.downloaded_bytes = 0;
@@ -530,24 +898,17 @@ impl DownloadRunner {
             self.item.status = status::DOWNLOADING.into();
             send_update(&self.tx, &self.item);
 
-            let mut geo_task = maybe_spawn_geo(&client, &self.item, probe_result.location_resolved);
+            let mut geo_task = maybe_spawn_geo(client, &self.item, probe_result.location_resolved);
             let run_started = Instant::now();
 
-            let outcome = match run_segmented(&client, &mut self.item, &cancel, &self.tx).await {
-                // Server membohongi byte range yang diumumkannya: body TIDAK boleh ditulis
-                // di offset segmen. Buang plan, potong file ke 0, ulangi satu koneksi.
+            let outcome = match run_segmented(client, &mut self.item, cancel, &self.tx, limiters).await {
                 SegmentedOutcome::RangeViolation => {
-                    restart_as_single_stream(&mut self.item, &storage);
+                    restart_as_single_stream(&mut self.item, storage);
                     send_update(&self.tx, &self.item);
-                    run_single_stream(&client, &mut self.item, &cancel, &self.tx).await
+                    run_single_stream(client, &mut self.item, cancel, &self.tx, limiters).await
                 }
                 SegmentedOutcome::Completed => Outcome::Completed,
                 SegmentedOutcome::Failed(msg) => {
-                    // FIX A: jangan langsung `Error`. Bila file di disk ternyata sudah
-                    // lengkap (semua segmen selesai + ukuran cocok / ukuran tak diketahui),
-                    // biarkan `completion_gate` yang memutuskan `Completed` vs `Error`
-                    // (paritas C# `CompleteLifecycle` yang selalu menjalankan gate dan
-                    // memakai `_workerFailure` hanya sebagai pesan bila gate gagal).
                     if segmented_result_is_actually_complete(&self.item) {
                         Outcome::Completed
                     } else {
@@ -562,6 +923,8 @@ impl DownloadRunner {
             if let Some(handle) = geo_task.take() {
                 if matches!(outcome, Outcome::Completed) {
                     let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+                } else {
+                    handle.abort();
                 }
             }
             apply_cached_geo(&mut self.item);
@@ -570,9 +933,9 @@ impl DownloadRunner {
                 self.item.status = status::VERIFYING.into();
                 send_update(&self.tx, &self.item);
             }
-            settle_async(&mut self.item, &storage, outcome).await;
+            settle_async(&mut self.item, storage, outcome).await;
             send_update(&self.tx, &self.item);
-            return self.item;
+            return self.item.clone();
         }
 
         if self.item.segments.is_empty() {
@@ -587,16 +950,18 @@ impl DownloadRunner {
         self.item.status = status::DOWNLOADING.into();
         send_update(&self.tx, &self.item);
 
-        let mut geo_task = maybe_spawn_geo(&client, &self.item, probe_result.location_resolved);
+        let mut geo_task = maybe_spawn_geo(client, &self.item, probe_result.location_resolved);
         let run_started = Instant::now();
 
-        let outcome = run_single_stream(&client, &mut self.item, &cancel, &self.tx).await;
+        let outcome = run_single_stream(client, &mut self.item, cancel, &self.tx, limiters).await;
         if matches!(outcome, Outcome::Completed) {
             self.item.active_seconds += run_started.elapsed().as_secs_f64();
         }
         if let Some(handle) = geo_task.take() {
             if matches!(outcome, Outcome::Completed) {
                 let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+            } else {
+                handle.abort();
             }
         }
         apply_cached_geo(&mut self.item);
@@ -605,10 +970,10 @@ impl DownloadRunner {
             self.item.status = status::VERIFYING.into();
             send_update(&self.tx, &self.item);
         }
-        settle_async(&mut self.item, &storage, outcome).await;
+        settle_async(&mut self.item, storage, outcome).await;
 
         send_update(&self.tx, &self.item);
-        self.item
+        self.item.clone()
     }
 }
 
@@ -665,7 +1030,7 @@ fn segmented_result_is_actually_complete(item: &DownloadItem) -> bool {
         return false;
     }
     let size_known = item.total_bytes > 0;
-    !size_known || file_len(&item.save_path) == item.total_bytes
+    !size_known || file_len(&item.working_file_path()) == item.total_bytes
 }
 
 /// Isi `item` dari hasil probe: ukuran, dukungan range, validator, digest, nama file,
@@ -762,12 +1127,14 @@ async fn run_single_stream(
     client: &Client,
     item: &mut DownloadItem,
     cancel: &watch::Receiver<bool>,
-    tx: &UnboundedSender<DownloadItem>,
+    tx: &ProgressTx,
+    limiters: &Limiters,
 ) -> Outcome {
     let mut attempts: u32 = 0;
 
     while !*cancel.borrow() && attempts < MAX_ATTEMPTS {
-        let already = file_len(&item.save_path);
+        let work_path = item.working_file_path();
+        let already = file_len(&work_path);
         if item.total_bytes > 0 && already == item.total_bytes {
             finish_segment(item, item.total_bytes);
             return Outcome::Completed;
@@ -783,7 +1150,7 @@ async fn run_single_stream(
             0
         };
 
-        match one_attempt(client, item, cancel, tx, resume_from).await {
+        match one_attempt(client, item, cancel, tx, resume_from, limiters).await {
             Attempt::Cancelled => return Outcome::Cancelled,
             Attempt::Fatal(msg) => {
                 set_segment_error(item);
@@ -797,12 +1164,6 @@ async fn run_single_stream(
                     set_segment_error(item);
                     return Outcome::Failed(err.to_string());
                 }
-                // Percobaan GAGAL: jangan pernah menyimpulkan "selesai" dari byte yang
-                // sudah tertulis (itu bug: body berkode/panjang-tak-diketahui yang terpotong
-                // bisa dicap `Completed`). Tunggu lalu ulangi; keputusan selesai hanya
-                // diambil saat body benar-benar berakhir (`Attempt::Eof`).
-                // `wait_before_retry` sudah menghormati `Retry-After`/backoff; jangan
-                // jatuh tembus ke sleep linear di bawah loop (backoff jadi dobel).
                 wait_before_retry(&err, attempts).await;
                 attempts += 1;
                 if attempts >= MAX_ATTEMPTS {
@@ -813,14 +1174,13 @@ async fn run_single_stream(
             }
             Attempt::Eof => {
                 // Body selesai: baru sekarang byte di disk boleh disimpulkan lengkap.
-                let written = file_len(&item.save_path);
+                let written = file_len(&item.working_file_path());
                 if item.total_bytes > 0 && written == item.total_bytes {
                     finish_segment(item, item.total_bytes);
                     return Outcome::Completed;
                 }
                 if item.total_bytes > 0 && written > item.total_bytes {
                     if resume_from > 0 && attempts + 1 < MAX_ATTEMPTS {
-                        // File lama/resume lebih besar dari Content-Length server: ulangi dari offset 0 dengan truncate.
                         item.supports_range = false;
                         attempts += 1;
                         set_segment_connecting(item);
@@ -861,8 +1221,9 @@ async fn one_attempt(
     client: &Client,
     item: &mut DownloadItem,
     cancel: &watch::Receiver<bool>,
-    tx: &UnboundedSender<DownloadItem>,
+    tx: &ProgressTx,
     resume_from: i64,
+    limiters: &Limiters,
 ) -> Attempt {
     let mut rb = client
         .get(item.url.clone())
@@ -964,7 +1325,8 @@ async fn one_attempt(
         }
     }
 
-    let file = match open_target(&item.save_path, resumed) {
+    let work_path = item.working_file_path();
+    let file = match open_target(&work_path, resumed) {
         Ok(f) => f,
         Err(e) => return Attempt::Transient(EngineError::Io(e.to_string())),
     };
@@ -972,16 +1334,19 @@ async fn one_attempt(
     set_segment_receiving(item, write_offset);
 
     if let Some(c) = coding {
-        // Entitas berkode: dekode STREAMING → hasil dekode ditulis di offset 0 sambil
-        // mengalir (paritas C# `OpenDecodedStream`). Jalur ini memakai memori terbatas
-        // (lihat `CodedDecoder`); bukan lagi menampung seluruh body terkompresi +
-        // hasil dekode sekaligus.
         let mut resp = resp;
-        // Panjang body terkode yang DIKLAIM server (Content-Length menghitung oktet
-        // terkode). Dipakai penjaga truncation di `stream_decode_to_file` (FIX B).
         let declared_coded_len = content_length(&resp);
-        let n = match stream_decode_to_file(&c, &mut resp, &file, cancel, item, tx, declared_coded_len)
-            .await
+        let n = match stream_decode_to_file(
+            &c,
+            &mut resp,
+            &file,
+            cancel,
+            item,
+            tx,
+            declared_coded_len,
+            limiters,
+        )
+        .await
         {
             Ok(n) => n,
             Err(other) => return other,
@@ -1058,7 +1423,7 @@ async fn one_attempt(
         if chunk.is_empty() {
             continue;
         }
-        let limit_active = GlobalSpeedLimiter::limit_kbps() > 0;
+        let limit_active = limiters.any_active();
         let step_size = if limit_active {
             THROTTLE_SLICE_BYTES
         } else {
@@ -1069,7 +1434,7 @@ async fn one_attempt(
             let end = (off + step_size).min(chunk.len());
             let block = &chunk[off..end];
             if limit_active {
-                if let Err(Cancelled) = GlobalSpeedLimiter::throttle(block.len(), cancel).await {
+                if let Err(Cancelled) = limiters.throttle_watch(block.len(), cancel).await {
                     let mut commit_fn = |committed: i64| {
                         if let Some(seg) = item.segments.first_mut() {
                             seg.current_byte = committed;
@@ -1142,18 +1507,20 @@ fn retry_blocking_io<T, F: FnMut() -> Result<T, String>>(mut op: F) -> Result<T,
 /// PE utuh + digest cocok. Gagal → `Error`, file dibiarkan di disk. Sukses → `sha256`,
 /// `completed_at`, flush, status `Completed`, hapus meta.
 fn completion_gate(item: &mut DownloadItem, storage: &StorageManager) {
-    let save_path = item.save_path.clone();
-    let path = Path::new(&save_path);
-    let _ = retry_blocking_io(|| Durability::flush_to_disk(path));
-    let file_length = file_len(&save_path);
+    let final_path_str = item.save_path.clone();
+    let final_path = Path::new(&final_path_str);
+    let work_path_str = item.working_file_path();
+    let work_path = Path::new(&work_path_str);
+
+    let _ = retry_blocking_io(|| Durability::flush_to_disk(work_path));
+    let file_length = file_len(&work_path_str);
 
     let all_complete = plan::all_segments_complete(&item.segments);
     let size_known = item.total_bytes > 0;
     let size_matches = !size_known || file_length == item.total_bytes;
 
     let structure_problem = retry_blocking_io(|| {
-        pe::validate_completed_binary(path)
-            .map_err(|e| e)
+        pe::validate_completed_binary_as(work_path, final_path)
     })
     .err();
     let structure_ok = size_matches && all_complete && structure_problem.is_none();
@@ -1162,7 +1529,7 @@ fn completion_gate(item: &mut DownloadItem, storage: &StorageManager) {
         let mut attempt = 0usize;
         const DELAYS_MS: [u64; 2] = [150, 350];
         loop {
-            match verify_completed_file(item, path) {
+            match verify_completed_file(item, work_path) {
                 Ok(()) => break Ok(()),
                 Err(EngineError::Io(ref msg)) if attempt < DELAYS_MS.len() => {
                     let _ = msg;
@@ -1177,22 +1544,39 @@ fn completion_gate(item: &mut DownloadItem, storage: &StorageManager) {
     };
 
     if all_complete && size_matches && structure_ok && hash_result.is_ok() {
+        let sha256 = retry_blocking_io(|| FileHasher::compute_hex(work_path, HashAlgorithmKind::Sha256)).ok();
+        let _ = retry_blocking_io(|| Durability::flush_to_disk(work_path));
+
+        if work_path != final_path {
+            if let Some(parent) = final_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            if let Err(err) = retry_blocking_io(|| {
+                std::fs::rename(work_path, final_path)
+                    .map_err(|e| format!("failed to promote {}: {e}", work_path.display()))
+            }) {
+                item.status = status::ERROR.into();
+                item.error_message = Some(err);
+                storage.save_item_meta(item);
+                return;
+            }
+            let _ = retry_blocking_io(|| Durability::flush_to_disk(final_path));
+        }
+
         item.status = status::COMPLETED.into();
-        // Hasil akhir `Completed` tidak boleh membawa pesan error (mis. pesan transient
-        // percobaan sebelumnya): status dan pesan harus konsisten.
         item.error_message = None;
         if size_known {
             item.downloaded_bytes = item.total_bytes;
         }
-        item.sha256 =
-            retry_blocking_io(|| FileHasher::compute_hex(path, HashAlgorithmKind::Sha256)).ok();
+        item.sha256 = sha256;
         item.completed_at = Some(now_stamp());
-        let _ = retry_blocking_io(|| Durability::flush_to_disk(path));
         storage.delete_item_meta(item);
     } else {
         item.status = status::ERROR.into();
         if let Err(e) = hash_result {
-            // Gagal digest: kedua digest ada di pesan; file TIDAK dihapus.
+            // Gagal digest: kedua digest ada di pesan; .hfpart dipertahankan, file final tidak ditimpa.
             item.error_message = Some(e.to_string());
         } else if !size_matches || !all_complete {
             let downloaded = plan::total_downloaded(&item.segments);
@@ -1342,7 +1726,8 @@ async fn verify_resume_overlap(
     if !item.supports_range || item.total_bytes <= 0 {
         return OverlapVerdict::Verified;
     }
-    if item.save_path.is_empty() || !Path::new(&item.save_path).exists() {
+    let work_path = item.working_file_path();
+    if work_path.is_empty() || !Path::new(&work_path).exists() {
         return OverlapVerdict::Verified;
     }
 
@@ -1364,7 +1749,7 @@ async fn verify_resume_overlap(
         let from = (seg.current_byte - window).max(seg.start_byte);
         let to = seg.current_byte - 1;
 
-        let on_disk = match read_bytes_from_disk(Path::new(&item.save_path), from, window as usize) {
+        let on_disk = match read_bytes_from_disk(Path::new(&work_path), from, window as usize) {
             Ok(bytes) if bytes.len() as i64 == window => bytes,
             // Kurang dari window di disk: tak ada yang bisa dibandingkan dengan aman.
             _ => continue,
@@ -1538,10 +1923,10 @@ fn maybe_spawn_geo(
     }))
 }
 
-fn send_update(tx: &UnboundedSender<DownloadItem>, item: &DownloadItem) {
+fn send_update(tx: &ProgressTx, item: &DownloadItem) {
     let mut snapshot = item.clone();
     apply_cached_geo(&mut snapshot);
-    let _ = tx.send(snapshot);
+    tx.send(snapshot);
 }
 
 fn file_len(path: &str) -> i64 {
@@ -1953,8 +2338,9 @@ async fn stream_decode_to_file(
     file: &std::fs::File,
     cancel: &watch::Receiver<bool>,
     item: &mut DownloadItem,
-    tx: &UnboundedSender<DownloadItem>,
+    tx: &ProgressTx,
     declared_coded_len: Option<i64>,
+    limiters: &Limiters,
 ) -> Result<i64, Attempt> {
     let mut decoder = CodedDecoder::new(coding).map_err(Attempt::Fatal)?;
     let mut out = vec![0u8; CODED_READ_BUFFER];
@@ -2016,7 +2402,7 @@ async fn stream_decode_to_file(
         }
         let produced = (decoder.total_out() - before_out) as usize;
         if produced > 0 {
-            if let Err(Cancelled) = GlobalSpeedLimiter::throttle(produced, cancel).await {
+            if let Err(Cancelled) = limiters.throttle_watch(produced, cancel).await {
                 return Err(Attempt::Cancelled);
             }
             if let Some(seg) = item.segments.first_mut() {
@@ -2166,6 +2552,7 @@ struct ItemView {
     last_modified: Option<String>,
     save_path: String,
     total_bytes: i64,
+    limiters: Limiters,
 }
 
 /// Hasil satu percobaan body range.
@@ -2235,11 +2622,12 @@ fn effective_connections(max_connections: i32) -> usize {
 /// Siapkan rencana segmen awal: pre-alokasi file sebesar `total_bytes` lalu bagi menjadi
 /// blok berurutan (paritas 1103-1123).
 fn prepare_segmented_plan(item: &mut DownloadItem, effective: usize) {
-    if !item.save_path.is_empty() {
-        if let Some(parent) = Path::new(&item.save_path).parent() {
+    let work_path = item.working_file_path();
+    if !work_path.is_empty() {
+        if let Some(parent) = Path::new(&work_path).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(f) = std::fs::File::create(&item.save_path) {
+        if let Ok(f) = std::fs::File::create(&work_path) {
             let _ = f.set_len(item.total_bytes.max(0) as u64);
         }
     }
@@ -2260,12 +2648,13 @@ fn restart_as_single_stream(item: &mut DownloadItem, storage: &StorageManager) {
         -1
     };
     item.segments.push(SegmentState::new(1, 0, end));
-    if !item.save_path.is_empty() {
+    let work_path = item.working_file_path();
+    if !work_path.is_empty() {
         if let Ok(f) = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&item.save_path)
+            .open(&work_path)
         {
             let _ = f.set_len(0);
         }
@@ -2370,7 +2759,8 @@ async fn run_segmented(
     client: &Client,
     item: &mut DownloadItem,
     cancel: &watch::Receiver<bool>,
-    tx: &UnboundedSender<DownloadItem>,
+    tx: &ProgressTx,
+    limiters: &Limiters,
 ) -> SegmentedOutcome {
     let effective = effective_connections(item.max_connections);
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -2409,8 +2799,9 @@ async fn run_segmented(
         headers: item.headers.clone(),
         etag: item.etag.clone(),
         last_modified: item.last_modified.clone(),
-        save_path: item.save_path.clone(),
+        save_path: item.working_file_path(),
         total_bytes: item.total_bytes,
+        limiters: limiters.clone(),
     });
 
     // Jembatan: cancel eksternal (pause) -> kanal berhenti internal.
@@ -2468,7 +2859,7 @@ async fn run_segmented(
                 snapshot.downloaded_bytes = live_bytes;
                 snapshot.speed_bps = speed;
                 snapshot.adaptive_connections = shared.effective.load(Ordering::SeqCst) as i32;
-                let _ = tx.send(snapshot);
+                tx.send(snapshot);
             }
         })
     };
@@ -2605,8 +2996,13 @@ async fn run_segmented(
     }
 
     monitor_finished.store(true, Ordering::SeqCst);
+    let _ = stop_tx.send(true);
+    set.abort_all();
+    while set.join_next().await.is_some() {}
     monitor.abort();
+    let _ = monitor.await;
     bridge.abort();
+    let _ = bridge.await;
 
     let cancelled = *cancel.borrow();
     let range_not_honored = shared.range_not_honored.load(Ordering::SeqCst);
@@ -3055,7 +3451,7 @@ async fn attempt_segment(
             continue;
         }
 
-        let limit_active = GlobalSpeedLimiter::limit_kbps() > 0;
+        let limit_active = view.limiters.any_active();
         let slice_len = if limit_active {
             THROTTLE_SLICE_BYTES
         } else {
@@ -3074,7 +3470,7 @@ async fn attempt_segment(
                 break 'stream;
             }
             if limit_active {
-                if let Err(Cancelled) = GlobalSpeedLimiter::throttle(take, stop).await {
+                if let Err(Cancelled) = view.limiters.throttle_watch(take, stop).await {
                     let mut commit = |c| commit_segment_offset(shared, seg_idx, c);
                     let _ = writer.finish(&mut commit).await;
                     reset_segment_claim(shared, seg_idx);
@@ -3323,6 +3719,7 @@ mod gate_tests {
         let mut item = DownloadItem::new("http://example.invalid/app.exe");
         item.file_name = "app.exe".into();
         item.save_path = path.to_string_lossy().into_owned();
+        item.use_temp_part_file = false;
         item.total_bytes = len;
         item.error_message = Some("old transient failure".into());
         let mut seg = SegmentState::new(1, 0, len - 1);
@@ -3355,6 +3752,7 @@ mod gate_tests {
         let mut item = DownloadItem::new("http://example.invalid/payload.bin");
         item.file_name = "payload.bin".into();
         item.save_path = path.to_string_lossy().into_owned();
+        item.use_temp_part_file = false;
         item.total_bytes = len;
         item.expected_hash = Some(announced);
         item.expected_hash_source = Some("user".into());
@@ -3439,6 +3837,7 @@ mod fix_round2_tests {
         let len = std::fs::metadata(&path).unwrap().len() as i64;
         let mut item = DownloadItem::new("http://example.invalid/payload.bin");
         item.save_path = path.to_string_lossy().into_owned();
+        item.use_temp_part_file = false;
         item.total_bytes = len;
         item.error_message = Some("stale worker failure".into());
         let mut seg = SegmentState::new(1, 0, len - 1);

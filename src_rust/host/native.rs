@@ -128,12 +128,30 @@ pub const DEFAULT_DAEMON_WAIT_MS: u64 = 3000;
 
 /// Tangani satu pesan native messaging dengan durasi tunggu daemon default (`3000 ms`).
 pub async fn handle_message(msg: &str, bridge_base: &str) -> String {
-    handle_message_with(msg, bridge_base, Duration::from_millis(DEFAULT_DAEMON_WAIT_MS)).await
+    handle_message_with(
+        msg,
+        bridge_base,
+        Duration::from_millis(DEFAULT_DAEMON_WAIT_MS),
+    )
+    .await
 }
 
 /// Tangani satu pesan native messaging dengan durasi tunggu daemon eksplisit
 /// (`daemon_wait` = batas waktu menunggu daemon hidup setelah [`spawn_daemon_once`]).
 pub async fn handle_message_with(msg: &str, bridge_base: &str, daemon_wait: Duration) -> String {
+    let env_token = std::env::var("HYPERFETCH_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    handle_message_with_token(msg, bridge_base, env_token.as_deref(), daemon_wait).await
+}
+
+/// Tangani satu pesan native messaging dengan token autentikasi bridge opsional.
+pub async fn handle_message_with_token(
+    msg: &str,
+    bridge_base: &str,
+    auth_token: Option<&str>,
+    daemon_wait: Duration,
+) -> String {
     let parsed: serde_json::Value = match serde_json::from_str(msg) {
         Ok(value) => value,
         Err(e) => return error_frame(&format!("Invalid JSON message: {e}")),
@@ -154,20 +172,27 @@ pub async fn handle_message_with(msg: &str, bridge_base: &str, daemon_wait: Dura
 
     // C# menangani `handshake` bersama `ping` (`:36`) dan menyertakan `daemonAlive` (`:44`).
     if kind == "ping" || kind == "handshake" {
-        let alive = is_daemon_alive(bridge_base).await;
-        return serde_json::json!({
+        let alive = is_daemon_alive_with_token(bridge_base, auth_token).await;
+        let mut obj = serde_json::json!({
             "ok": true,
             "type": "pong",
             "host": "HyperFetchHost.exe",
             "version": "1.0.0",
             "daemonAlive": alive
-        })
-        .to_string();
+        });
+        if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty()) {
+            obj["token"] = serde_json::Value::String(tok.to_string());
+        }
+        return obj.to_string();
+    }
+
+    if kind == "batch" {
+        return forward_batch(msg, bridge_base, auth_token, daemon_wait).await;
     }
 
     // C#: `type == "download" || !string.IsNullOrEmpty(url)` (`:47`).
     if kind == "download" || !url.is_empty() {
-        return forward_download(msg, bridge_base, daemon_wait).await;
+        return forward_download(msg, bridge_base, auth_token, daemon_wait).await;
     }
 
     // C# `:60`: literal persis, tanpa medan tambahan.
@@ -177,23 +202,29 @@ pub async fn handle_message_with(msg: &str, bridge_base: &str, daemon_wait: Dura
 /// Hidupkan daemon bila perlu, lalu `POST` JSON mentah ke `{bridge_base}/api/downloads`
 /// (timeout 4 dtk) dan bentuk balasan `download_ack`. `ok` hanya bila status respons 200;
 /// body respons bridge **tidak** diteruskan (paritas `ForwardToDaemon` C# `:165-189`).
-async fn forward_download(raw_json: &str, bridge_base: &str, daemon_wait: Duration) -> String {
-    if !is_daemon_alive(bridge_base).await {
+async fn forward_download(
+    raw_json: &str,
+    bridge_base: &str,
+    auth_token: Option<&str>,
+    daemon_wait: Duration,
+) -> String {
+    if !is_daemon_alive_with_token(bridge_base, auth_token).await {
         spawn_daemon_once(None);
-        wait_for_daemon(bridge_base, daemon_wait).await;
+        wait_for_daemon(bridge_base, auth_token, daemon_wait).await;
     }
 
     let url = format!("{}/api/downloads", bridge_base.trim_end_matches('/'));
     // Client bersama (OnceLock) — tetap dari `engine::http` (no-gzip/identity).
     let client = bridge_client();
-    let ok = match client
+    let mut req = client
         .post(&url)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
         .timeout(Duration::from_secs(BRIDGE_TIMEOUT_SECS))
-        .body(raw_json.to_string())
-        .send()
-        .await
-    {
+        .body(raw_json.to_string());
+    if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("X-Hyperfetch-Token", tok);
+    }
+    let ok = match req.send().await {
         Ok(response) => response.status().as_u16() == 200,
         Err(_) => false,
     };
@@ -206,12 +237,52 @@ async fn forward_download(raw_json: &str, bridge_base: &str, daemon_wait: Durati
     .to_string()
 }
 
-/// Tunggu daemon hidup paling lama `daemon_wait`, poll [`is_daemon_alive`] tiap 200 ms
-/// (paritas loop `Thread.Sleep(200)` 15x C# `:155-159`). `daemon_wait == 0` -> tanpa tunggu.
-async fn wait_for_daemon(bridge_base: &str, daemon_wait: Duration) {
+/// Teruskan payload batch URL ke `{bridge_base}/api/batch`.
+async fn forward_batch(
+    raw_json: &str,
+    bridge_base: &str,
+    auth_token: Option<&str>,
+    daemon_wait: Duration,
+) -> String {
+    if !is_daemon_alive_with_token(bridge_base, auth_token).await {
+        spawn_daemon_once(None);
+        wait_for_daemon(bridge_base, auth_token, daemon_wait).await;
+    }
+
+    let url = format!("{}/api/batch", bridge_base.trim_end_matches('/'));
+    let client = bridge_client();
+    let mut req = client
+        .post(&url)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .timeout(Duration::from_secs(BRIDGE_TIMEOUT_SECS))
+        .body(raw_json.to_string());
+    if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("X-Hyperfetch-Token", tok);
+    }
+    let (ok, queued) = match req.send().await {
+        Ok(response) if response.status().as_u16() == 200 => {
+            let body = response.text().await.unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let q = v.get("queued").and_then(|x| x.as_u64()).unwrap_or(0);
+            (true, q)
+        }
+        _ => (false, 0),
+    };
+
+    serde_json::json!({
+        "ok": ok,
+        "type": "batch_ack",
+        "queued": queued,
+        "status": if ok { "captured" } else { "daemon_unreachable" }
+    })
+    .to_string()
+}
+
+/// Tunggu daemon hidup paling lama `daemon_wait`, poll [`is_daemon_alive_with_token`] tiap 200 ms.
+async fn wait_for_daemon(bridge_base: &str, auth_token: Option<&str>, daemon_wait: Duration) {
     let deadline = Instant::now() + daemon_wait;
     loop {
-        if is_daemon_alive(bridge_base).await {
+        if is_daemon_alive_with_token(bridge_base, auth_token).await {
             return;
         }
         let now = Instant::now();
@@ -228,15 +299,24 @@ async fn wait_for_daemon(bridge_base: &str, daemon_wait: Duration) {
     }
 }
 
-/// `true` bila `GET {bridge_base}/api/ping` membalas 200 (paritas `IsDaemonAlive` C# `:122-139`,
-/// timeout 1000 ms). Async: memakai runtime pemanggil dan client [`bridge_client`] yang
-/// sama dengan [`forward_download`] — tidak ada thread + runtime baru per panggilan.
+/// `true` bila `GET {bridge_base}/api/ping` membalas 200.
 pub async fn is_daemon_alive(bridge_base: &str) -> bool {
+    let env_token = std::env::var("HYPERFETCH_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    is_daemon_alive_with_token(bridge_base, env_token.as_deref()).await
+}
+
+/// `true` bila `GET {bridge_base}/api/ping` dengan token opsional membalas 200.
+pub async fn is_daemon_alive_with_token(bridge_base: &str, auth_token: Option<&str>) -> bool {
     let url = format!("{}/api/ping", bridge_base.trim_end_matches('/'));
-    bridge_client()
+    let mut req = bridge_client()
         .get(&url)
-        .timeout(Duration::from_millis(1000))
-        .send()
+        .timeout(Duration::from_millis(1000));
+    if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty()) {
+        req = req.header("X-Hyperfetch-Token", tok);
+    }
+    req.send()
         .await
         .map(|response| response.status().as_u16() == 200)
         .unwrap_or(false)

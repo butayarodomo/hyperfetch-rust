@@ -1,38 +1,51 @@
-//! `LocalApiServer` — server HTTP/1.1 minimal di `127.0.0.1:<port>`.
-//!
-//! Port jalur `LocalApiServer.HandleClient` C# (`src/ExtensionBridge.cs:88-215`, route +
-//! body persis). Anatomi:
-//! - terima koneksi (satu task per koneksi), baca sampai `\r\n\r\n`, parse baris request
-//!   (`METHOD PATH HTTP/1.1`) dan header `Content-Length`, lalu baca body (dipakai Task 3);
-//! - balas dengan `Connection: close`, `Content-Length` eksplisit, dan header CORS;
-//! - error pada satu koneksi tidak menghentikan loop `accept`.
-//!
-//! Route yang ada di Task 2:
-//! 1. `OPTIONS` apa pun -> `200` body persis `{"ok":true}`;
-//! 2. `GET /` atau `GET /dashboard*` -> `200` HTML dari [`crate::bridge::dashboard`];
-//! 3. `GET /api/ping|/api/status|/api/downloads` -> `200` `manager.status_payload()`;
-//! 4. selain itu -> `404` body persis `{"ok":false,"error":"Not found"}`.
-//!
-//! `POST /api/downloads` (capture) dan `POST /api/action` juga ditangani di sini (Task 3);
-//! body/status persis C# `src/ExtensionBridge.cs:168-205`.
+//! `LocalApiServer` — hardened HTTP/1.1 server on `127.0.0.1:<port>` with:
+//! - Foreign `Origin` rejection (`403 Forbidden`, allowing loopback & pinned extension origins)
+//! - CSPRNG `bridge_auth_token` (`X-Hyperfetch-Token` / `?token=`, `401 Unauthorized` when invalid)
+//! - `GET /api/events` (SSE live status push with fast disconnect detection & socket cleanup)
+//! - `POST /api/batch` (batch queue up to 500 URLs)
+//! - `POST /api/refresh-url` (refresh expired URL/Referer/Cookies without losing partial bytes)
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::app::manager::{CaptureRequest, DownloadManager};
-use crate::bridge::dashboard::dashboard_html;
+use crate::batch;
+use crate::bridge::dashboard::dashboard_html_with_token;
+use crate::extension::FIXED_EXTENSION_ID;
 use crate::models::AppConfig;
 
-/// Batas header yang diterima (bytes) sebelum koneksi ditutup: jaga-jaga terhadap klien
-/// yang tidak pernah mengirim `\r\n\r\n`.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SSE_CLIENTS: usize = 32;
 
-/// Body `POST /api/downloads` — paritas `CapturePayload` C# (`src/ExtensionBridge.cs:15-28`).
-/// Field camelCase + `default` supaya body parsial (`{}`, `{"url":"..."}`) tetap bisa dibaca.
+/// Generate a 256-bit (64 hex chars) CSPRNG token using OS entropy (`getrandom`).
+pub fn generate_auth_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).expect("OS CSPRNG getrandom failed");
+    hex::encode(bytes)
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct CapturePayload {
@@ -42,12 +55,34 @@ struct CapturePayload {
     cookies: Option<String>,
     user_agent: Option<String>,
     file_size: i64,
-    /// Digest yang sudah diketahui pemanggil (`"sha256:..."`).
     hash: Option<String>,
+    priority: Option<i32>,
+    speed_limit_kbps: Option<i32>,
     headers: Option<std::collections::HashMap<String, String>>,
 }
 
-/// Body `POST /api/action` — paritas `ActionPayload` C#.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct BatchPayload {
+    urls: Vec<String>,
+    items: Vec<CapturePayload>,
+    referer: Option<String>,
+    cookies: Option<String>,
+    user_agent: Option<String>,
+    start_now: Option<bool>,
+    priority: Option<i32>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RefreshUrlPayload {
+    id: String,
+    url: String,
+    referer: Option<String>,
+    cookies: Option<String>,
+    resume: Option<bool>,
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
 struct ActionPayload {
@@ -55,27 +90,84 @@ struct ActionPayload {
     action: String,
 }
 
-/// Server HTTP lokal. `cfg` dipertahankan untuk komponen lanjutan (Task 3 memvalidasi host
-/// lewat daftar global `AppConfig::is_excluded_host(url, None)`, paritas C# custom list `null`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OriginVerdict {
+    AllowedLoopbackOrNone,
+    AllowedPinnedExtension,
+    AllowedFirefoxExtension,
+    Forbidden,
+}
+
+fn classify_origin(origin: Option<&str>, pinned_origins: &[String]) -> OriginVerdict {
+    let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
+        return OriginVerdict::AllowedLoopbackOrNone;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if pinned_origins.iter().any(|p| p == &lower) {
+        return OriginVerdict::AllowedPinnedExtension;
+    }
+    if lower.starts_with("moz-extension://") && lower.len() > "moz-extension://".len() {
+        return OriginVerdict::AllowedFirefoxExtension;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return OriginVerdict::Forbidden;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return OriginVerdict::Forbidden;
+    }
+    let Some(host) = parsed.host_str() else {
+        return OriginVerdict::Forbidden;
+    };
+    let h = host.to_ascii_lowercase();
+    if h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]" {
+        OriginVerdict::AllowedLoopbackOrNone
+    } else {
+        OriginVerdict::Forbidden
+    }
+}
+
+struct SseClientGuard(Arc<AtomicUsize>);
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ServerState {
+    port: u16,
+    manager: Arc<DownloadManager>,
+    auth_token: String,
+    pinned_extension_origins: Vec<String>,
+    active_sse_clients: Arc<AtomicUsize>,
+    cancel: CancellationToken,
+    #[allow(dead_code)]
+    alive_marker: Arc<()>,
+}
+
+/// Server HTTP lokal hardened.
 pub struct LocalApiServer {
     port: u16,
     manager: Arc<DownloadManager>,
-    _config: AppConfig,
+    config: AppConfig,
+    extra_extension_origins: Vec<String>,
 }
 
 impl LocalApiServer {
-    /// Bangun server pada `port` untuk `manager` (dipakai untuk payload status + aksi).
     pub fn new(port: u16, manager: Arc<DownloadManager>, cfg: AppConfig) -> Self {
         Self {
             port,
             manager,
-            _config: cfg,
+            config: cfg,
+            extra_extension_origins: Vec::new(),
         }
     }
 
-    /// Coba nyalakan listener + loop `accept`; kembalikan [`Err`] bila bind gagal
-    /// (mis. port sudah dipakai) dengan pesan yang menyebut alamat lengkap termasuk port.
-    /// Dipakai binary utama supaya port terpakai tidak menghasilkan panic backtrace.
+    pub fn with_extension_origin(mut self, origin: impl Into<String>) -> Self {
+        self.extra_extension_origins
+            .push(origin.into().trim().trim_end_matches('/').to_ascii_lowercase());
+        self
+    }
+
     pub async fn try_start(self) -> std::io::Result<LocalApiServerHandle> {
         let listener = TcpListener::bind(("127.0.0.1", self.port))
             .await
@@ -85,29 +177,64 @@ impl LocalApiServer {
                     format!("bridge bind 127.0.0.1:{} gagal: {}", self.port, err),
                 )
             })?;
-        let manager = self.manager;
+        let actual_port = listener.local_addr()?.port();
+        let auth_token = if !self.config.bridge_auth_token.trim().is_empty() {
+            self.config.bridge_auth_token.trim().to_string()
+        } else {
+            generate_auth_token()
+        };
+
+        let mut pinned = vec![format!("chrome-extension://{FIXED_EXTENSION_ID}")];
+        for ext in self.extra_extension_origins {
+            if !ext.is_empty() && !pinned.contains(&ext) {
+                pinned.push(ext);
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        let active_sse_clients = Arc::new(AtomicUsize::new(0));
+        let alive_marker = Arc::new(());
+        let weak_marker = Arc::downgrade(&alive_marker);
+        let state = Arc::new(ServerState {
+            port: actual_port,
+            manager: self.manager,
+            auth_token: auth_token.clone(),
+            pinned_extension_origins: pinned,
+            active_sse_clients: active_sse_clients.clone(),
+            cancel: cancel.clone(),
+            alive_marker,
+        });
+
+        let accept_state = state;
         let task = tokio::spawn(async move {
             loop {
-                match listener.accept().await {
-                    Ok((stream, _peer)) => {
-                        let mgr = manager.clone();
-                        tokio::spawn(async move { handle_client(stream, mgr).await });
+                tokio::select! {
+                    _ = accept_state.cancel.cancelled() => break,
+                    res = listener.accept() => {
+                        match res {
+                            Ok((stream, _peer)) => {
+                                let st = accept_state.clone();
+                                tokio::spawn(async move {
+                                    handle_client(stream, st).await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    // Error `accept` tidak boleh mematikan loop; keluar hanya bila listener
-                    // benar-benar tidak bisa dipakai lagi.
-                    Err(_) => break,
                 }
             }
         });
+
         Ok(LocalApiServerHandle {
-            port: self.port,
+            port: actual_port,
+            auth_token,
+            active_sse_clients,
+            cancel,
+            weak_marker,
             task: Some(task),
         })
     }
 
-    /// Nyalakan listener + loop `accept` di task terpisah; kembalikan segera ke pemanggil.
-    /// Panic dengan pesan yang menyebut port bila bind gagal (paritas lama). Pakai
-    /// [`try_start`](Self::try_start) bila pemanggil ingin menangani kegagalan bind sendiri.
     pub async fn start(self) -> LocalApiServerHandle {
         let port = self.port;
         self.try_start()
@@ -116,72 +243,137 @@ impl LocalApiServer {
     }
 }
 
-/// Tanda tangan (handle) server yang sudah berjalan.
+/// Handle server HTTP lokal yang sedang berjalan.
 pub struct LocalApiServerHandle {
     port: u16,
+    auth_token: String,
+    active_sse_clients: Arc<AtomicUsize>,
+    cancel: CancellationToken,
+    weak_marker: Weak<()>,
     task: Option<JoinHandle<()>>,
 }
 
 impl LocalApiServerHandle {
-    /// Port yang didengarkan server ini.
     pub fn port(&self) -> u16 {
         self.port
     }
 
-    /// URL dasar, mis. `http://127.0.0.1:19000`.
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    /// Hentikan server: batalkan loop `accept` (listener di-drop) dan tunggu task selesai.
-    /// Setelah ini, koneksi baru ke `port` ditolak.
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
+    }
+
+    pub fn active_sse_clients(&self) -> usize {
+        self.active_sse_clients.load(Ordering::Acquire)
+    }
+
+    pub fn weak_state(&self) -> Weak<()> {
+        self.weak_marker.clone()
+    }
+
     pub async fn shutdown(mut self) {
+        self.cancel.cancel();
         if let Some(task) = self.task.take() {
-            task.abort();
             let _ = task.await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while self.active_sse_clients.load(Ordering::Acquire) > 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 }
 
-/// `GET` helper untuk test: kirim request dan kembalikan `(status_code, body)`.
-/// Transport gagal (koneksi ditolak/timeout) dikodekan sebagai `(0, "")`.
+impl Drop for LocalApiServerHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test HTTP helpers
+// ---------------------------------------------------------------------------
+
 pub async fn http_get(port: u16, path: &str) -> (u16, String) {
-    request(port, "GET", path, None).await
+    request(port, "GET", path, None, &[]).await
 }
 
-/// `GET` helper untuk test yang juga memerlukan header respons: kembalikan
-/// `(status_code, headers, body)` dengan nama header huruf kecil. Transport gagal
-/// dikodekan sebagai `(0, [], "")`. Tidak mengubah perilaku [`http_get`].
+pub async fn http_get_with_token(port: u16, path: &str, token: &str) -> (u16, String) {
+    request(port, "GET", path, None, &[("X-Hyperfetch-Token", token)]).await
+}
+
 pub async fn http_get_full(port: u16, path: &str) -> (u16, Vec<(String, String)>, String) {
-    request_full(port, "GET", path, None).await
+    request_full(port, "GET", path, None, &[]).await
 }
 
-/// `POST` helper untuk test (dipakai Task 3).
 pub async fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
-    request(port, "POST", path, Some(body)).await
+    request(port, "POST", path, Some(body), &[]).await
 }
 
-/// Kirim satu request HTTP/1.1 mentah ke `127.0.0.1:<port>` dan kembalikan `(code, body)`.
-async fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
-    let (code, _headers, body) = request_full(port, method, path, body).await;
+pub async fn http_post_with_token(
+    port: u16,
+    path: &str,
+    body: &str,
+    token: &str,
+) -> (u16, String) {
+    request(
+        port,
+        "POST",
+        path,
+        Some(body),
+        &[("X-Hyperfetch-Token", token)],
+    )
+    .await
+}
+
+pub async fn http_request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, Vec<(String, String)>, String) {
+    request_full(port, method, path, body, extra_headers).await
+}
+
+async fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, String) {
+    let (code, _headers, body) = request_full(port, method, path, body, extra_headers).await;
     (code, body)
 }
 
-/// Kirim satu request HTTP/1.1 mentah dan uraikan `(status, headers, body)`.
-/// Nama header diturunkan ke huruf kecil; urutan seperti dikirim server.
 async fn request_full(
     port: u16,
     method: &str,
     path: &str,
     body: Option<&str>,
+    extra_headers: &[(&str, &str)],
 ) -> (u16, Vec<(String, String)>, String) {
     let fut = async {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
         let payload = body.unwrap_or("");
-        let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n",
             payload.as_bytes().len()
         );
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(payload);
+
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
         let mut buf = Vec::new();
@@ -208,22 +400,38 @@ async fn request_full(
     }
 }
 
-/// Layani satu koneksi; semua error ditelan supaya loop `accept` tetap hidup.
-async fn handle_client(mut stream: TcpStream, manager: Arc<DownloadManager>) {
-    let _ = serve(&mut stream, &manager).await;
+// ---------------------------------------------------------------------------
+// Connection handler
+// ---------------------------------------------------------------------------
+
+async fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
+    let _ = serve(&mut stream, &state).await;
     let _ = stream.shutdown().await;
 }
 
-/// Baca request, pilih route, tulis balasan.
-async fn serve(stream: &mut TcpStream, manager: &DownloadManager) -> std::io::Result<()> {
+fn extract_query_token(target: &str) -> Option<String> {
+    let (_, query) = target.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" && !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn serve(stream: &mut TcpStream, state: &ServerState) -> std::io::Result<()> {
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
 
-    // --- header sampai `\r\n\r\n` ---
     let header_end = loop {
-        let n = stream.read(&mut chunk).await?;
+        let n = tokio::select! {
+            _ = state.cancel.cancelled() => return Ok(()),
+            res = stream.read(&mut chunk) => res?,
+        };
         if n == 0 {
-            return Ok(()); // klien menutup tanpa mengirim header lengkap
+            return Ok(());
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = find_header_end(&buf) {
@@ -239,16 +447,35 @@ async fn serve(stream: &mut TcpStream, manager: &DownloadManager) -> std::io::Re
     let request_line = lines.next().unwrap_or("");
     let mut tokens = request_line.split(' ');
     let method = tokens.next().unwrap_or("GET").to_uppercase();
-    let path = tokens.next().unwrap_or("/").to_string();
+    let raw_target = tokens.next().unwrap_or("/").to_string();
+    let path_only = raw_target.split('?').next().unwrap_or("/");
 
     let mut content_length = 0usize;
+    let mut origin_header: Option<String> = None;
+    let mut token_header: Option<String> = None;
+
     for line in lines {
         if let Some(value) = strip_ci_prefix(line, "content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
+        } else if let Some(value) = strip_ci_prefix(line, "origin:") {
+            origin_header = Some(value.trim().to_string());
+        } else if let Some(value) = strip_ci_prefix(line, "x-hyperfetch-token:") {
+            token_header = Some(value.trim().to_string());
         }
     }
 
-    // --- body (dipakai Task 3) ---
+    if content_length > MAX_BODY_BYTES {
+        return write_response(
+            stream,
+            400,
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"Body too large\"}",
+            None,
+            state.port,
+        )
+        .await;
+    }
+
     let body_start = header_end + 4;
     let mut body: Vec<u8> = buf[body_start..].to_vec();
     while body.len() < content_length {
@@ -266,40 +493,100 @@ async fn serve(stream: &mut TcpStream, manager: &DownloadManager) -> std::io::Re
         Vec::new()
     };
 
-    // --- route ---
+    // 1. Origin validation (403 Forbidden for foreign origins)
+    let origin_verdict = classify_origin(origin_header.as_deref(), &state.pinned_extension_origins);
+    if origin_verdict == OriginVerdict::Forbidden {
+        return write_response(
+            stream,
+            403,
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"Forbidden origin\"}",
+            None,
+            state.port,
+        )
+        .await;
+    }
+    let cors_origin = origin_header.as_deref();
+
     if method == "OPTIONS" {
-        return write_response(stream, 200, "application/json; charset=utf-8", "{\"ok\":true}").await;
+        return write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            "{\"ok\":true}",
+            cors_origin,
+            state.port,
+        )
+        .await;
     }
 
-    if method == "GET" && (path == "/" || path.starts_with("/dashboard")) {
-        return write_response(stream, 200, "text/html; charset=utf-8", dashboard_html()).await;
+    // Dashboard HTML (localhost web UI) — injects CSPRNG token for authenticated fetch/SSE.
+    if method == "GET" && (path_only == "/" || path_only.starts_with("/dashboard")) {
+        let html = dashboard_html_with_token(&state.auth_token);
+        return write_response(
+            stream,
+            200,
+            "text/html; charset=utf-8",
+            &html,
+            cors_origin,
+            state.port,
+        )
+        .await;
+    }
+
+    // 2. Auth token check on all `/api/*` routes (pinned Chrome extension origin exempt).
+    if path_only.starts_with("/api/") {
+        let is_pinned_ext = origin_verdict == OriginVerdict::AllowedPinnedExtension;
+        let query_tok = extract_query_token(&raw_target);
+        let provided = token_header.as_deref().or(query_tok.as_deref()).unwrap_or("");
+        if !is_pinned_ext && !ct_eq(provided, &state.auth_token) {
+            return write_response(
+                stream,
+                401,
+                "application/json; charset=utf-8",
+                "{\"ok\":false,\"error\":\"Unauthorized\"}",
+                cors_origin,
+                state.port,
+            )
+            .await;
+        }
+    }
+
+    // 3. SSE endpoint: `GET /api/events`
+    if method == "GET" && path_only == "/api/events" {
+        return serve_sse(stream, state, cors_origin).await;
     }
 
     if method == "GET"
-        && (path.starts_with("/api/ping")
-            || path.starts_with("/api/status")
-            || path.starts_with("/api/downloads"))
+        && (path_only.starts_with("/api/ping")
+            || path_only.starts_with("/api/status")
+            || path_only.starts_with("/api/downloads"))
     {
-        let payload = serde_json::to_string(&manager.status_payload()).unwrap_or_default();
-        return write_response(stream, 200, "application/json; charset=utf-8", &payload).await;
+        let payload = serde_json::to_string(&state.manager.status_payload()).unwrap_or_default();
+        return write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            &payload,
+            cors_origin,
+            state.port,
+        )
+        .await;
     }
 
-    // --- `POST /api/downloads` (capture) — paritas C# 168-190 ---
-    if method == "POST" && path.starts_with("/api/downloads") {
-        // C# `ser.Deserialize<CapturePayload>` melempar pada body tak terbaca dan
-        // `catch {}` menutup koneksi tanpa balasan -> paritas: drop koneksi.
+    if method == "POST" && path_only.starts_with("/api/downloads") {
         let raw: serde_json::Value = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(_) => return Ok(()),
         };
-        // C#: JSON literal `null` ter-deserialize jadi payload null -> jatuh ke cabang
-        // "Missing url". Tanpa cabang ini kita drop koneksi, padahal C# membalas 400.
         if raw.is_null() {
             return write_response(
                 stream,
                 400,
                 "application/json; charset=utf-8",
                 "{\"ok\":false,\"error\":\"Missing url\"}",
+                cors_origin,
+                state.port,
             )
             .await;
         }
@@ -313,6 +600,8 @@ async fn serve(stream: &mut TcpStream, manager: &DownloadManager) -> std::io::Re
                 400,
                 "application/json; charset=utf-8",
                 "{\"ok\":false,\"error\":\"Missing url\"}",
+                cors_origin,
+                state.port,
             )
             .await;
         }
@@ -322,6 +611,8 @@ async fn serve(stream: &mut TcpStream, manager: &DownloadManager) -> std::io::Re
                 400,
                 "application/json; charset=utf-8",
                 "{\"ok\":false,\"error\":\"Excluded host (in-browser service worker/SPA)\"}",
+                cors_origin,
+                state.port,
             )
             .await;
         }
@@ -334,38 +625,174 @@ async fn serve(stream: &mut TcpStream, manager: &DownloadManager) -> std::io::Re
             hash: payload.hash,
             headers: payload.headers.unwrap_or_default().into_iter().collect(),
             file_size: payload.file_size,
+            priority: payload.priority.unwrap_or(0),
+            speed_limit_kbps: payload.speed_limit_kbps.unwrap_or(0),
+            ..Default::default()
         };
-        return match manager.capture(request) {
+        return match state.manager.capture(request) {
             Ok(_) => {
                 write_response(
                     stream,
                     200,
                     "application/json; charset=utf-8",
                     "{\"ok\":true,\"status\":\"captured\"}",
+                    cors_origin,
+                    state.port,
                 )
                 .await
             }
             Err(message) => {
-                // `Err` dari manager di-escape lewat serde_json (bukan rangkai manual).
                 let body = serde_json::json!({ "ok": false, "error": message }).to_string();
-                write_response(stream, 400, "application/json; charset=utf-8", &body).await
+                write_response(
+                    stream,
+                    400,
+                    "application/json; charset=utf-8",
+                    &body,
+                    cors_origin,
+                    state.port,
+                )
+                .await
             }
         };
     }
 
-    // --- `POST /api/action` — paritas C# 192-205 (aksi tak dikenal tetap 200) ---
-    if method == "POST" && path.starts_with("/api/action") {
+    if method == "POST" && path_only == "/api/batch" {
+        let payload: BatchPayload = match serde_json::from_slice(&body_bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                return write_response(
+                    stream,
+                    400,
+                    "application/json; charset=utf-8",
+                    "{\"ok\":false,\"error\":\"Invalid batch JSON\"}",
+                    cors_origin,
+                    state.port,
+                )
+                .await;
+            }
+        };
+
+        let mut requests = Vec::new();
+        for raw_u in payload.urls {
+            if let Ok(expanded) = batch::expand_pattern(&raw_u, batch::MAX_BATCH_URLS) {
+                for url in expanded {
+                    if requests.len() >= batch::MAX_BATCH_URLS {
+                        break;
+                    }
+                    requests.push(CaptureRequest {
+                        url,
+                        referer: payload.referer.clone(),
+                        cookies: payload.cookies.clone(),
+                        user_agent: payload.user_agent.clone(),
+                        priority: payload.priority.unwrap_or(0),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        for item in payload.items {
+            if requests.len() >= batch::MAX_BATCH_URLS {
+                break;
+            }
+            if item.url.trim().is_empty() {
+                continue;
+            }
+            requests.push(CaptureRequest {
+                url: item.url,
+                file_name: item.file_name,
+                referer: item.referer.or_else(|| payload.referer.clone()),
+                cookies: item.cookies.or_else(|| payload.cookies.clone()),
+                user_agent: item.user_agent.or_else(|| payload.user_agent.clone()),
+                hash: item.hash,
+                headers: item.headers.unwrap_or_default().into_iter().collect(),
+                file_size: item.file_size,
+                priority: item.priority.or(payload.priority).unwrap_or(0),
+                speed_limit_kbps: item.speed_limit_kbps.unwrap_or(0),
+                ..Default::default()
+            });
+        }
+
+        let start_now = payload.start_now.unwrap_or(true);
+        let (ids, errors) = state.manager.enqueue_batch(requests, None, None, start_now);
+        let resp = serde_json::json!({
+            "ok": true,
+            "queued": ids.len(),
+            "ids": ids,
+            "errors": errors,
+        })
+        .to_string();
+        return write_response(
+            stream,
+            200,
+            "application/json; charset=utf-8",
+            &resp,
+            cors_origin,
+            state.port,
+        )
+        .await;
+    }
+
+    if method == "POST" && path_only == "/api/refresh-url" {
+        let payload: RefreshUrlPayload = match serde_json::from_slice(&body_bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                return write_response(
+                    stream,
+                    400,
+                    "application/json; charset=utf-8",
+                    "{\"ok\":false,\"error\":\"Invalid JSON\"}",
+                    cors_origin,
+                    state.port,
+                )
+                .await;
+            }
+        };
+        return match state.manager.refresh_item_url(
+            &payload.id,
+            &payload.url,
+            payload.referer.as_deref(),
+            payload.cookies.as_deref(),
+            payload.resume.unwrap_or(false),
+        ) {
+            Ok(()) => {
+                write_response(
+                    stream,
+                    200,
+                    "application/json; charset=utf-8",
+                    "{\"ok\":true}",
+                    cors_origin,
+                    state.port,
+                )
+                .await
+            }
+            Err(e) => {
+                let body = serde_json::json!({"ok": false, "error": e}).to_string();
+                write_response(
+                    stream,
+                    400,
+                    "application/json; charset=utf-8",
+                    &body,
+                    cors_origin,
+                    state.port,
+                )
+                .await
+            }
+        };
+    }
+
+    if method == "POST" && path_only.starts_with("/api/action") {
         let raw: serde_json::Value = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(_) => return Ok(()),
         };
-        // Paritas C#: payload `null` -> `act == null` -> 400 `{ok:false}`.
         if raw.is_null() {
             return write_response(
                 stream,
                 400,
                 "application/json; charset=utf-8",
                 "{\"ok\":false}",
+                cors_origin,
+                state.port,
             )
             .await;
         }
@@ -373,22 +800,25 @@ async fn serve(stream: &mut TcpStream, manager: &DownloadManager) -> std::io::Re
             Ok(a) => a,
             Err(_) => return Ok(()),
         };
-        // C# memakai `string.IsNullOrEmpty` (bukan whitespace) untuk kedua field.
         if act.id.is_empty() || act.action.is_empty() {
             return write_response(
                 stream,
                 400,
                 "application/json; charset=utf-8",
                 "{\"ok\":false}",
+                cors_origin,
+                state.port,
             )
             .await;
         }
-        let _ = manager.action(&act.id, &act.action);
+        let _ = state.manager.action(&act.id, &act.action);
         return write_response(
             stream,
             200,
             "application/json; charset=utf-8",
             "{\"ok\":true}",
+            cors_origin,
+            state.port,
         )
         .await;
     }
@@ -398,24 +828,107 @@ async fn serve(stream: &mut TcpStream, manager: &DownloadManager) -> std::io::Re
         404,
         "application/json; charset=utf-8",
         "{\"ok\":false,\"error\":\"Not found\"}",
+        cors_origin,
+        state.port,
     )
     .await
 }
 
-/// Tulis balasan lengkap (header + body) dengan `Content-Length` eksplisit dan CORS.
+async fn serve_sse(
+    stream: &mut TcpStream,
+    state: &ServerState,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let cur = state.active_sse_clients.load(Ordering::Acquire);
+    if cur >= MAX_SSE_CLIENTS {
+        return write_response(
+            stream,
+            503,
+            "application/json; charset=utf-8",
+            "{\"ok\":false,\"error\":\"Too many SSE clients\"}",
+            cors_origin,
+            state.port,
+        )
+        .await;
+    }
+
+    state.active_sse_clients.fetch_add(1, Ordering::AcqRel);
+    let _guard = SseClientGuard(state.active_sse_clients.clone());
+
+    let allow_origin = cors_origin
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.port));
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nVary: Origin\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await?;
+
+    let initial = serde_json::to_string(&state.manager.status_payload()).unwrap_or_default();
+    let frame = format!("event: status\ndata: {initial}\n\n");
+    stream.write_all(frame.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut rx = state.manager.subscribe_events();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+    heartbeat.tick().await;
+    let mut read_probe = [0u8; 64];
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = state.cancel.cancelled() => break,
+            // Fast client disconnect detection without spawning a separate reader task.
+            rd = stream.read(&mut read_probe) => {
+                match rd {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            recv = rx.recv() => {
+                match recv {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        while rx.try_recv().is_ok() {}
+                        let payload = serde_json::to_string(&state.manager.status_payload()).unwrap_or_default();
+                        let msg = format!("event: status\ndata: {payload}\n\n");
+                        if stream.write_all(msg.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                if stream.write_all(b": keepalive\n\n").await.is_err() || stream.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 async fn write_response(
     stream: &mut TcpStream,
     code: u16,
     content_type: &str,
     body: &str,
+    cors_origin: Option<&str>,
+    port: u16,
 ) -> std::io::Result<()> {
     let status_text = match code {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        503 => "Service Unavailable",
         _ => "Not Found",
     };
+    let allow_origin = cors_origin
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
     let head = format!(
-        "HTTP/1.1 {code} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\n\r\n",
+        "HTTP/1.1 {code} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Content-Type, X-Hyperfetch-Token\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\n\r\n",
         body.as_bytes().len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -423,7 +936,6 @@ async fn write_response(
     stream.flush().await
 }
 
-/// Cari offset `\r\n\r\n` (akhir header) pada buffer.
 fn find_header_end(data: &[u8]) -> Option<usize> {
     if data.len() < 4 {
         return None;
@@ -431,7 +943,6 @@ fn find_header_end(data: &[u8]) -> Option<usize> {
     (0..=data.len() - 4).find(|&i| &data[i..i + 4] == b"\r\n\r\n")
 }
 
-/// `Some(rest)` bila `line` diawali `prefix` tanpa peduli besar-kecil huruf.
 fn strip_ci_prefix<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix) {
         Some(&line[prefix.len()..])
