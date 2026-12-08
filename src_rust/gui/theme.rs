@@ -8,6 +8,7 @@
 //! statis (`DarkTheme.IsLightMode`) dan suite dijalankan `--test-threads=1`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use egui::Color32;
 
@@ -256,4 +257,65 @@ pub fn apply_egui_visuals(ctx: &egui::Context) {
     });
     ctx.set_visuals_of(egui::Theme::Light, v.clone());
     ctx.set_visuals_of(egui::Theme::Dark, v);
+}
+
+const FALLBACK_FONT_NAME: &str = "hyperfetch_system_fallback";
+static CACHED_FALLBACK_FONT: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+
+fn load_system_fallback_font_bytes() -> Option<&'static Arc<Vec<u8>>> {
+    CACHED_FALLBACK_FONT
+        .get_or_init(|| {
+            #[cfg(windows)]
+            let candidates: &[&str] = &[
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\segoeui.ttf",
+            ];
+            #[cfg(not(windows))]
+            let candidates: &[&str] = &[
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ];
+            for path in candidates {
+                if let Ok(bytes) = std::fs::read(path) {
+                    if !bytes.is_empty() {
+                        return Some(Arc::new(bytes));
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+/// Pasang font fallback sistem (CJK / Unicode) ke belakang keluarga Proportional & Monospace
+/// tanpa mengubah metrik font Latin bawaan egui. Aman dipanggil berulang (sekali per Context).
+pub fn install_fallback_fonts(ctx: &egui::Context) {
+    let key = egui::Id::unique("hyperfetch_fallback_fonts_installed");
+    let already = ctx.data_mut(|d| d.get_temp::<bool>(key).unwrap_or(false));
+    if already {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, true));
+
+    let Some(bytes) = load_system_fallback_font_bytes() else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        FALLBACK_FONT_NAME.to_string(),
+        Arc::new(egui::FontData::from_owned(bytes.as_ref().clone())),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push(FALLBACK_FONT_NAME.to_string());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push(FALLBACK_FONT_NAME.to_string());
+    ctx.set_fonts(fonts);
 }

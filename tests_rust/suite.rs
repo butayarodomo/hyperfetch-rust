@@ -5628,6 +5628,297 @@ mod gui_dialogs {
         assert_eq!(add.url, "", "render tidak mengubah isi form");
         assert_eq!(options.connections, 8);
     }
+
+    #[test]
+    fn capture_confirm_fits_inside_popup_and_buttons_are_clickable() {
+        use hyperfetch::app::manager::CaptureRequest;
+        use hyperfetch::gui::app::CAPTURE_POPUP_SIZE;
+        use hyperfetch::gui::dialogs::{
+            draw_capture_confirm, CaptureConfirmAction, CaptureConfirmForm,
+        };
+
+        let ctx = egui::Context::default();
+        theme::install_fallback_fonts(&ctx);
+        theme::apply_egui_visuals(&ctx);
+        let p = theme::palette();
+
+        let make_form = || {
+            let mut form = CaptureConfirmForm::from_capture(
+                CaptureRequest {
+                    url: "https://drive.usercontent.google.com/download?id=1A6Skr53A-iwGQuyHwISvmU-veryLongTokenString"
+                        .to_string(),
+                    file_name: Some("Ultra测试_文件.zip".to_string()),
+                    referer: Some("https://drive.google.com/".to_string()),
+                    file_size: 4_530_000,
+                    hash: Some("sha256:0123456789abcdef0123456789abcdef".to_string()),
+                    ..Default::default()
+                },
+                &AppConfig {
+                    base_download_dir: "/home/hermes/Downloads/HyperFetch".to_string(),
+                    ..Default::default()
+                },
+            );
+            form.connections = 8;
+            form
+        };
+
+        let [w, h] = CAPTURE_POPUP_SIZE;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, h),
+            )),
+            ..Default::default()
+        };
+
+        let mut form = make_form();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let p = *p;
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.bg_canvas)
+                        .inner_margin(egui::Margin::same(14)),
+                )
+                .show(ui, |ui| {
+                    let _ = draw_capture_confirm(ui, &p, &mut form);
+                });
+        });
+        let content_bounds = out
+            .shapes
+            .iter()
+            .skip(1)
+            .map(|s| s.shape.visual_bounding_rect().intersect(s.clip_rect))
+            .filter(|r| r.is_positive())
+            .fold(egui::Rect::NOTHING, |acc, r| acc.union(r));
+        out.textures_delta.clear();
+        assert!(
+            content_bounds.max.x <= w - 8.0 && content_bounds.max.y <= h - 10.0,
+            "New Download content meluap keluar {CAPTURE_POPUP_SIZE:?}: bounds={content_bounds:?}"
+        );
+
+        // Uji klik pada ketiga tombol (Download, Add to Queue, Cancel) pada posisi bar bawah.
+        let button_y = content_bounds.max.y - 17.0;
+        let cases = [
+            (egui::pos2(14.0 + 70.0, button_y), CaptureConfirmAction::DownloadNow),
+            (egui::pos2(14.0 + 210.0, button_y), CaptureConfirmAction::AddToQueue),
+            (egui::pos2(w - 14.0 - 48.0, button_y), CaptureConfirmAction::Cancel),
+        ];
+        for (pos, expected) in cases {
+            let mut f = make_form();
+            let click_ctx = egui::Context::default();
+            theme::apply_egui_visuals(&click_ctx);
+            let mut pre = click_ctx.run_ui(raw.clone(), |ui| {
+                let p = *p;
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(p.bg_canvas)
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ui, |ui| {
+                        let _ = draw_capture_confirm(ui, &p, &mut f);
+                    });
+            });
+            pre.textures_delta.clear();
+
+            let mut click_raw = raw.clone();
+            click_raw.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let mut got = CaptureConfirmAction::None;
+            let mut post = click_ctx.run_ui(click_raw, |ui| {
+                let p = *p;
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(p.bg_canvas)
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ui, |ui| {
+                        got = draw_capture_confirm(ui, &p, &mut f);
+                    });
+            });
+            post.textures_delta.clear();
+            assert_eq!(got, expected, "Tombol di {pos:?} harus memicu {expected:?}");
+        }
+    }
+
+    #[test]
+    fn options_all_five_tabs_fit_without_horizontal_overflow() {
+        use hyperfetch::gui::app::SETTINGS_DIALOG_WIDTH;
+        use hyperfetch::gui::dialogs::SETTINGS_TABS;
+
+        let p = theme::palette();
+        let inner_w = SETTINGS_DIALOG_WIDTH - 24.0;
+        for (tab, label) in SETTINGS_TABS {
+            let ctx = egui::Context::default();
+            theme::apply_egui_visuals(&ctx);
+            let mut form = options_from_config(&AppConfig::default());
+            form.active_tab = tab;
+            form.host_rules_text = "*.example.com | 4 | 2048 | Bearer token |".to_string();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(SETTINGS_DIALOG_WIDTH, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                        egui::pos2(12.0, 12.0),
+                        egui::vec2(inner_w, 660.0),
+                    )),
+                    |ui| {
+                        let _ = draw_options(ui, p, &mut form);
+                    },
+                );
+            });
+            let max_x = out
+                .shapes
+                .iter()
+                .map(|s| s.shape.visual_bounding_rect().intersect(s.clip_rect))
+                .filter(|r| r.is_positive())
+                .map(|r| r.max.x)
+                .fold(0.0f32, f32::max);
+            out.textures_delta.clear();
+            assert!(
+                max_x <= SETTINGS_DIALOG_WIDTH - 6.0,
+                "Tab Settings '{label}' meluap horizontal: max_x={max_x} > {SETTINGS_DIALOG_WIDTH}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_secondary_dialogs_fit_without_horizontal_overflow() {
+        use hyperfetch::gui::app::ADD_URL_DIALOG_WIDTH;
+        use hyperfetch::gui::dialogs::{
+            draw_batch_url, draw_delete_confirm, draw_multi_file_picker,
+            draw_post_queue_countdown, draw_properties, draw_refresh_url, BatchUrlForm,
+            CountdownDialogState, DeleteConfirmState, MultiFilePickerForm, PropertiesForm,
+            RefreshUrlForm,
+        };
+        use hyperfetch::postprocess::PostQueueCountdown;
+        use hyperfetch::resolvers::ResolvedFile;
+
+        let p = theme::palette();
+        let check_fit = |name: &str, width: f32, draw: &mut dyn FnMut(&mut egui::Ui)| {
+            let ctx = egui::Context::default();
+            theme::apply_egui_visuals(&ctx);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 650.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                        egui::pos2(12.0, 12.0),
+                        egui::vec2(width - 24.0, 620.0),
+                    )),
+                    |ui| draw(ui),
+                );
+            });
+            let max_x = out
+                .shapes
+                .iter()
+                .map(|s| s.shape.visual_bounding_rect().intersect(s.clip_rect))
+                .filter(|r| r.is_positive())
+                .map(|r| r.max.x)
+                .fold(0.0f32, f32::max);
+            out.textures_delta.clear();
+            assert!(
+                max_x <= width - 6.0,
+                "Dialog '{name}' meluap horizontal: max_x={max_x} > {width}"
+            );
+        };
+
+        let mut add = AddUrlForm::default();
+        check_fit("Add URL", ADD_URL_DIALOG_WIDTH, &mut |ui| {
+            let _ = draw_add_url(ui, p, &mut add);
+        });
+
+        let mut batch = BatchUrlForm::from_config(&AppConfig::default());
+        check_fit("Batch URL", 580.0, &mut |ui| {
+            let _ = draw_batch_url(ui, p, &mut batch);
+        });
+
+        let mut refresh = RefreshUrlForm {
+            item_id: "r1".into(),
+            file_name: "VeryLongFileName_ForTestingRefreshDialog_1234567890.zip".into(),
+            downloaded_bytes: 512 * 1024,
+            new_url: "https://example.com/fresh.zip".into(),
+            new_referer: String::new(),
+            new_cookies: String::new(),
+        };
+        check_fit("Refresh URL", 540.0, &mut |ui| {
+            let _ = draw_refresh_url(ui, p, &mut refresh);
+        });
+
+        let mut props = PropertiesForm {
+            item_id: "p1".into(),
+            file_name: "VeryLongFileName_PropertiesDialog_Archive.tar.gz".into(),
+            url: "https://example.com/very/long/url/that/must/truncate/cleanly.tar.gz".into(),
+            save_path: "/home/hermes/Downloads/HyperFetch/Compressed/very_long_file_name.tar.gz"
+                .into(),
+            expected_hash: format!("sha256:{}", "b".repeat(64)),
+            sha256_hash: "a".repeat(64),
+            priority: 3,
+            speed_limit_kbps: 1024,
+        };
+        check_fit("Properties", 560.0, &mut |ui| {
+            let _ = draw_properties(ui, p, &mut props);
+        });
+
+        let mut del = DeleteConfirmState {
+            item_ids: vec!["d1".into()],
+            summary_name: "VeryLongFileName_To_Delete_From_Disk_And_List_12345678.iso".into(),
+            delete_files: true,
+        };
+        check_fit("Delete Confirm", 460.0, &mut |ui| {
+            let _ = draw_delete_confirm(ui, p, &mut del);
+        });
+
+        let mut picker = MultiFilePickerForm::new(
+            "Gofile",
+            "VeryLongFolderTitle_WithMultipleArchives_v1.4.0",
+            "https://gofile.io/d/test",
+            vec![ResolvedFile {
+                name: "VeryLongArchivePart01_With_Long_Suffix_Name.zip".into(),
+                relative_path: String::new(),
+                size: 123_456_789,
+                direct_url: "https://cdn.example/part01.zip".into(),
+                expected_hash: None,
+                headers: Vec::new(),
+            }],
+            8,
+        );
+        check_fit("Multi File Picker", 560.0, &mut |ui| {
+            let _ = draw_multi_file_picker(ui, p, &mut picker);
+        });
+
+        let mut countdown = CountdownDialogState {
+            countdown: PostQueueCountdown::new("Shutdown", 30),
+        };
+        check_fit("Countdown", 460.0, &mut |ui| {
+            let _ = draw_post_queue_countdown(ui, p, &mut countdown);
+        });
+    }
 }
 
 /// Task 7 (C7): ikon aplikasi/tray. Semua render terjadi di CPU (mis. rasterisasi manual
@@ -6351,6 +6642,823 @@ mod gui_app {
         let monitor2 = egui::Rect::from_min_max(egui::pos2(1920.0, 0.0), egui::pos2(3840.0, 1032.0));
         let mon2_pos = centered_popup_position(monitor2, [680.0, 540.0], Some(egui::pos2(2600.0, 500.0)));
         assert!(mon2_pos.x >= 1928.0 && mon2_pos.x + 696.0 <= 3832.0, "monitor 2 clamp failed: {mon2_pos:?}");
+    }
+
+    #[test]
+    fn completed_window_fits_inside_dynamic_size_minimal_and_full() {
+        use hyperfetch::gui::app::completed_popup_size;
+        use hyperfetch::gui::task_window::draw_task_window;
+        use hyperfetch::gui::theme;
+        use hyperfetch::gui::viewmodel::UiState;
+        use hyperfetch::models::{status, DownloadItem};
+
+        let dir = super::scratch("gui_app_completed_fit");
+        let existing_file = dir.join("done.zip");
+        std::fs::write(&existing_file, b"ok").unwrap();
+
+        let mut minimal = DownloadItem::new("https://example.com/done.zip");
+        minimal.id = "done-min".into();
+        minimal.file_name = "done.zip".into();
+        minimal.save_path = existing_file.to_string_lossy().into_owned();
+        minimal.status = status::COMPLETED.into();
+        minimal.total_bytes = 10_000_000;
+        minimal.downloaded_bytes = 10_000_000;
+        minimal.active_seconds = 3.2;
+
+        let mut full = minimal.clone();
+        full.id = "done-full".into();
+        full.save_path = dir.join("missing.zip").to_string_lossy().into_owned();
+        full.expected_hash = Some(format!("sha256:{}", "c".repeat(64)));
+        full.sha256 = Some("d".repeat(64));
+
+        for (tag, item) in [("minimal", &minimal), ("full", &full)] {
+            let [w, h] = completed_popup_size(item);
+            let ctx = egui::Context::default();
+            theme::apply_egui_visuals(&ctx);
+            let mut state = UiState::new();
+            state.refresh(std::slice::from_ref(item));
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let p = *theme::palette();
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(p.bg_canvas)
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ui, |ui| {
+                        draw_task_window(ui, &mut state, item);
+                    });
+            });
+            let bounds = out
+                .shapes
+                .iter()
+                .skip(1)
+                .map(|s| s.shape.visual_bounding_rect().intersect(s.clip_rect))
+                .filter(|r| r.is_positive())
+                .fold(egui::Rect::NOTHING, |acc, r| acc.union(r));
+            out.textures_delta.clear();
+            assert!(
+                bounds.max.x <= w - 8.0 && bounds.max.y <= h - 8.0,
+                "Completed popup ({tag}) meluap keluar [{w}x{h}]: bounds={bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_window_fits_inside_default_and_min_size_without_overflow() {
+        use hyperfetch::gui::app::{progress_popup_size, PROGRESS_POPUP_MIN_SIZE};
+        use hyperfetch::gui::task_window::draw_task_window;
+        use hyperfetch::gui::theme;
+        use hyperfetch::gui::viewmodel::UiState;
+        use hyperfetch::models::{status, DownloadItem, SegmentState};
+
+        let mut item = DownloadItem::new("https://example.com/archive.iso");
+        item.id = "prog-full".into();
+        item.file_name = "archive.iso".into();
+        item.status = status::ERROR.into();
+        item.total_bytes = 800 * 1024 * 1024;
+        item.downloaded_bytes = 400 * 1024 * 1024;
+        item.expected_hash = Some(format!("sha256:{}", "e".repeat(64)));
+        item.sha256 = Some("f".repeat(64));
+        item.error_message = Some("HTTP 403 Forbidden: token expired, refresh URL.".into());
+        item.segments = (1..=8)
+            .map(|id| SegmentState {
+                id,
+                start_byte: (id as i64 - 1) * 100 * 1024 * 1024,
+                current_byte: (id as i64 - 1) * 100 * 1024 * 1024 + 50 * 1024 * 1024,
+                end_byte: id as i64 * 100 * 1024 * 1024 - 1,
+                status: status::RECEIVING.into(),
+                speed_bps: 1_500_000.0,
+            })
+            .collect();
+
+        // Item 16-segment acak (work-stealing) + pesan error panjang multi-baris + restart_reason.
+        let mut item_16 = DownloadItem::new("https://releases.example.com/big-image.tar.zst");
+        item_16.id = "prog-16".into();
+        item_16.file_name = "big-image-16seg.tar.zst".into();
+        item_16.status = status::ERROR.into();
+        item_16.total_bytes = 1600 * 1024 * 1024;
+        item_16.downloaded_bytes = 1040 * 1024 * 1024;
+        item_16.max_connections = 8;
+        item_16.expected_hash = Some(format!("sha256:{}", "d".repeat(64)));
+        item_16.sha256 = Some("a".repeat(64));
+        item_16.error_message = Some(
+            "HTTP 403 Forbidden: temporary signed CDN token expired while fetching segment #12. Click Refresh Download Address to supply a fresh session URL and resume without losing downloaded bytes."
+                .into(),
+        );
+        item_16.restart_reason = Some("Re-negotiated range offsets after CDN edge switch.".into());
+        // Sengaja urutkan acak seperti work-stealing di downloads.json nyata.
+        let order = [1, 3, 5, 7, 9, 11, 13, 15, 2, 4, 6, 8, 10, 12, 14, 16];
+        item_16.segments = order
+            .into_iter()
+            .map(|id| {
+                let s = (id as i64 - 1) * 100 * 1024 * 1024;
+                let e = id as i64 * 100 * 1024 * 1024 - 1;
+                SegmentState {
+                    id,
+                    start_byte: s,
+                    current_byte: if id % 2 == 0 { e + 1 } else { s + 55 * 1024 * 1024 },
+                    end_byte: e,
+                    status: if id % 2 == 0 {
+                        status::COMPLETED.into()
+                    } else {
+                        status::RECEIVING.into()
+                    },
+                    speed_bps: if id % 2 == 0 { 0.0 } else { 1_850_000.0 },
+                }
+            })
+            .collect();
+
+        let cases = [
+            ("8seg-dynamic", &item, progress_popup_size(&item), true),
+            ("8seg-min", &item, PROGRESS_POPUP_MIN_SIZE, true),
+            ("16seg-dynamic", &item_16, progress_popup_size(&item_16), true),
+            ("16seg-min", &item_16, PROGRESS_POPUP_MIN_SIZE, true),
+            ("16seg-collapsed", &item_16, PROGRESS_POPUP_MIN_SIZE, false),
+        ];
+
+        for (tag, case_item, [w, h], expanded) in cases {
+            let ctx = egui::Context::default();
+            theme::apply_egui_visuals(&ctx);
+            let mut state = UiState::new();
+            state.refresh(std::slice::from_ref(case_item));
+            state.popup_for(case_item).part_info_expanded = expanded;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let p = *theme::palette();
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(p.bg_canvas)
+                            .inner_margin(egui::Margin::same(14)),
+                    )
+                    .show(ui, |ui| {
+                        draw_task_window(ui, &mut state, case_item);
+                    });
+            });
+            let bounds = out
+                .shapes
+                .iter()
+                .skip(1)
+                .map(|s| s.shape.visual_bounding_rect().intersect(s.clip_rect))
+                .filter(|r| r.is_positive())
+                .fold(egui::Rect::NOTHING, |acc, r| acc.union(r));
+            out.textures_delta.clear();
+            assert!(
+                bounds.max.x <= w + 0.5 && bounds.max.y <= h + 0.5,
+                "Progress popup ({tag}) meluap keluar [{w}x{h}]: bounds={bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_strip_stays_within_bounds_for_1_8_16_segments() {
+        use hyperfetch::gui::{theme, widgets};
+        use hyperfetch::models::{status, DownloadItem, SegmentState};
+
+        for seg_count in [1usize, 8, 16] {
+            let mut item = DownloadItem::new("https://example.com/test.bin");
+            item.id = format!("strip-{seg_count}");
+            item.status = status::DOWNLOADING.into();
+            item.total_bytes = seg_count as i64 * 1000;
+            item.downloaded_bytes = item.total_bytes * 3 / 5;
+            // Sisipkan urutan segmen tidak terurut seperti work-stealing.
+            let mut ids: Vec<i32> = (1..=seg_count as i32).collect();
+            ids.reverse();
+            item.segments = ids
+                .into_iter()
+                .map(|id| {
+                    let s = (id as i64 - 1) * 1000;
+                    SegmentState {
+                        id,
+                        start_byte: s,
+                        current_byte: s + 600,
+                        end_byte: s + 999,
+                        status: status::RECEIVING.into(),
+                        speed_bps: 500_000.0,
+                    }
+                })
+                .collect();
+
+            let ctx = egui::Context::default();
+            theme::apply_egui_visuals(&ctx);
+            let strip_rect =
+                egui::Rect::from_min_size(egui::pos2(16.0, 20.0), egui::vec2(240.0, 12.0));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300.0, 60.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let p = *theme::palette();
+                    widgets::segment_strip_animated(ui.painter(), strip_rect, &p, Some(&item), 0.5);
+                },
+            );
+            for s in &out.shapes {
+                let r = s.shape.visual_bounding_rect().intersect(s.clip_rect);
+                if !r.is_positive() {
+                    continue;
+                }
+                assert!(
+                    r.min.x >= strip_rect.min.x - 1.0
+                        && r.max.x <= strip_rect.max.x + 1.0
+                        && r.min.y >= strip_rect.min.y - 1.0
+                        && r.max.y <= strip_rect.max.y + 1.0,
+                    "segment_strip ({seg_count} segs) menggambar di luar strip_rect {strip_rect:?}: {r:?}"
+                );
+            }
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn x11_work_area_parser_and_chrome_center_math() {
+        use hyperfetch::gui::app::{centered_popup_position_with_chrome, parse_x11_work_area};
+
+        assert_eq!(parse_x11_work_area(&[]), None);
+        assert_eq!(parse_x11_work_area(&[0, 28, 0, 1052]), None);
+        assert_eq!(
+            parse_x11_work_area(&[0, 28, 1920, 1052, 0, 28, 1920, 1052]),
+            Some((0.0, 28.0, 1920.0, 1052.0))
+        );
+
+        let work = egui::Rect::from_min_size(egui::pos2(0.0, 28.0), egui::vec2(1920.0, 1052.0));
+        let pos = centered_popup_position_with_chrome(work, [640.0, 424.0], [10.0, 32.0], None);
+        let center_x = pos.x + (640.0 + 10.0) * 0.5;
+        let center_y = pos.y + (424.0 + 32.0) * 0.5;
+        assert!((center_x - work.center().x).abs() < 1.0);
+        assert!((center_y - work.center().y).abs() < 1.0);
+    }
+
+    #[test]
+    fn fallback_fonts_render_cjk_text_without_panic() {
+        use hyperfetch::gui::theme;
+
+        let ctx = egui::Context::default();
+        theme::install_fallback_fonts(&ctx);
+        theme::apply_egui_visuals(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 120.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.label("Ultra测试_文件_テスト.zip");
+        });
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+        out.textures_delta.clear();
+        assert!(!prims.is_empty(), "teks CJK harus ter-tessellasi");
+    }
+
+    #[test]
+    fn gradient_rounded_rect_has_aa_feathering_and_smooth_perimeter() {
+        use hyperfetch::gui::{icons, theme, widgets};
+
+        let ctx = egui::Context::default();
+        theme::apply_egui_visuals(&ctx);
+        let badge_rect = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(30.0, 30.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(200.0, 100.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let p = *theme::palette();
+                icons::paint_gradient_rounded_rect(
+                    ui.painter(),
+                    badge_rect,
+                    15.0,
+                    p.accent_cyan,
+                    p.accent_purple,
+                );
+                let _ = widgets::add_url_pill_button(ui, &p, "Add URL");
+            },
+        );
+        let mesh = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .expect("paint_gradient_rounded_rect harus memancarkan Shape::Mesh");
+        assert!(
+            mesh.vertices.len() >= 100,
+            "lingkaran 30x30 butuh perimeter halus + ring AA (>= 100 vertex), dapat {}",
+            mesh.vertices.len()
+        );
+        assert!(
+            mesh.vertices.iter().any(|v| v.color.a() == 255),
+            "harus memiliki vertex isi solid"
+        );
+        assert!(
+            mesh.vertices.iter().any(|v| v.color.a() == 0),
+            "harus memiliki ring feathering anti-alias transparan"
+        );
+        let expanded = badge_rect.expand(1.5);
+        for v in &mesh.vertices {
+            assert!(
+                expanded.contains(v.pos),
+                "vertex mesh {:?} keluar dari batas {:?}",
+                v.pos,
+                expanded
+            );
+        }
+        out.textures_delta.clear();
+    }
+
+    /// Helper visual (diabaikan pada run CI standar): render seluruh dialog/popup yang diubah
+    /// ke direktori keluaran `HYPERFETCH_VISUAL_OUT` untuk inspeksi visual.
+    #[test]
+    #[ignore]
+    fn render_visual_audit_pngs() {
+        use hyperfetch::app::manager::CaptureRequest;
+        use hyperfetch::gui::app::{
+            completed_popup_size, progress_popup_size, ADD_URL_DIALOG_WIDTH, CAPTURE_POPUP_SIZE,
+            SETTINGS_DIALOG_WIDTH,
+        };
+        use hyperfetch::gui::capture::render_ui_to_png;
+        use hyperfetch::gui::dialogs::{
+            draw_capture_confirm, draw_options, draw_properties, options_from_config,
+            CaptureConfirmForm, PropertiesForm, SettingsTab,
+        };
+        use hyperfetch::gui::task_window::draw_task_window;
+        use hyperfetch::gui::theme;
+        use hyperfetch::gui::viewmodel::UiState;
+        use hyperfetch::models::{status, AppConfig, DownloadItem, SegmentState};
+
+        let out_dir = std::path::PathBuf::from(
+            std::env::var("HYPERFETCH_VISUAL_OUT").expect("set HYPERFETCH_VISUAL_OUT"),
+        );
+
+        // 1. New Download - Hyperfetch (matching user screenshot)
+        {
+            let ctx = egui::Context::default();
+            let mut form = CaptureConfirmForm::from_capture(
+                CaptureRequest {
+                    url: "https://drive.usercontent.google.com/download?id=1A6Skr53A-iwGQuyHwISvmU-v"
+                        .into(),
+                    file_name: Some("Ultra测试_文件.zip".into()),
+                    referer: Some("https://drive.google.com/".into()),
+                    file_size: 4_529_848,
+                    ..Default::default()
+                },
+                &AppConfig {
+                    base_download_dir: "/home/hermes/Downloads/HyperFetch".into(),
+                    ..Default::default()
+                },
+            );
+            form.connections = 8;
+            let [w, h] = CAPTURE_POPUP_SIZE;
+            render_ui_to_png(
+                &ctx,
+                w as u32,
+                h as u32,
+                &out_dir.join("new_download_capture.png"),
+                |ui| {
+                    let p = *theme::palette();
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_canvas)
+                                .inner_margin(egui::Margin::same(14)),
+                        )
+                        .show(ui, |ui| {
+                            let _ = draw_capture_confirm(ui, &p, &mut form);
+                        });
+                },
+            )
+            .unwrap();
+        }
+
+        // 2. Completed Full (expected + sha256 + missing file)
+        {
+            let ctx = egui::Context::default();
+            let mut item = DownloadItem::new("https://update.code.visualstudio.com/1.96.2/stable");
+            item.id = "vis-done".into();
+            item.file_name = "VSCodeUserSetup-x64-1.96.2.exe".into();
+            item.save_path = "/home/hermes/Downloads/HyperFetch/Programs/VSCodeUserSetup-x64-1.96.2.exe".into();
+            item.status = status::COMPLETED.into();
+            item.total_bytes = 104_523_912;
+            item.downloaded_bytes = 104_523_912;
+            item.active_seconds = 12.8;
+            item.category = "Programs".into();
+            item.expected_hash = Some(format!("sha256:{}", "a".repeat(64)));
+            item.sha256 = Some("a".repeat(64));
+            let [w, h] = completed_popup_size(&item);
+            let mut state = UiState::new();
+            state.refresh(std::slice::from_ref(&item));
+            render_ui_to_png(
+                &ctx,
+                w as u32,
+                h as u32,
+                &out_dir.join("completed_full.png"),
+                |ui| {
+                    let p = *theme::palette();
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_canvas)
+                                .inner_margin(egui::Margin::same(14)),
+                        )
+                        .show(ui, |ui| {
+                            draw_task_window(ui, &mut state, &item);
+                        });
+                },
+            )
+            .unwrap();
+        }
+
+        // 3. Progress Full (sha256 + error + 8 segments)
+        {
+            let ctx = egui::Context::default();
+            let mut item = DownloadItem::new("https://releases.ubuntu.com/24.04/ubuntu.iso");
+            item.id = "vis-prog".into();
+            item.file_name = "ubuntu-24.04.2-desktop-amd64.iso".into();
+            item.status = status::ERROR.into();
+            item.total_bytes = 800 * 1024 * 1024;
+            item.downloaded_bytes = 400 * 1024 * 1024;
+            item.expected_hash = Some(format!("sha256:{}", "b".repeat(64)));
+            item.sha256 = Some("c".repeat(64));
+            item.error_message = Some("HTTP 403 Forbidden: token expired, refresh URL.".into());
+            item.segments = (1..=8)
+                .map(|id| SegmentState {
+                    id,
+                    start_byte: (id as i64 - 1) * 100 * 1024 * 1024,
+                    current_byte: (id as i64 - 1) * 100 * 1024 * 1024 + 50 * 1024 * 1024,
+                    end_byte: id as i64 * 100 * 1024 * 1024 - 1,
+                    status: status::RECEIVING.into(),
+                    speed_bps: 1_500_000.0,
+                })
+                .collect();
+            let [w, h] = progress_popup_size(&item);
+            let mut state = UiState::new();
+            state.refresh(std::slice::from_ref(&item));
+            state.popup_for(&item);
+            render_ui_to_png(
+                &ctx,
+                w as u32,
+                h as u32,
+                &out_dir.join("progress_full.png"),
+                |ui| {
+                    let p = *theme::palette();
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_canvas)
+                                .inner_margin(egui::Margin::same(14)),
+                        )
+                        .show(ui, |ui| {
+                            draw_task_window(ui, &mut state, &item);
+                        });
+                },
+            )
+            .unwrap();
+        }
+
+        // 4. Settings Network & Proxy Tab
+        {
+            let ctx = egui::Context::default();
+            let mut form = options_from_config(&AppConfig::default());
+            form.active_tab = SettingsTab::NetworkProxy;
+            form.host_rules_text = "*.example.com | 4 | 2048 | Bearer xxx |".into();
+            render_ui_to_png(
+                &ctx,
+                SETTINGS_DIALOG_WIDTH as u32,
+                500,
+                &out_dir.join("settings_network_tab.png"),
+                |ui| {
+                    let p = *theme::palette();
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_canvas)
+                                .inner_margin(egui::Margin::same(12)),
+                        )
+                        .show(ui, |ui| {
+                            let _ = draw_options(ui, &p, &mut form);
+                        });
+                },
+            )
+            .unwrap();
+        }
+
+        // 5. Properties Dialog
+        {
+            let ctx = egui::Context::default();
+            let mut props = PropertiesForm {
+                item_id: "vis-prop".into(),
+                file_name: "VeryLongFileName_PropertiesDialog_Archive.tar.gz".into(),
+                url: "https://example.com/very/long/url/that/must/truncate/cleanly.tar.gz".into(),
+                save_path: "/home/hermes/Downloads/HyperFetch/Compressed/archive.tar.gz".into(),
+                expected_hash: format!("sha256:{}", "b".repeat(64)),
+                sha256_hash: "a".repeat(64),
+                priority: 3,
+                speed_limit_kbps: 1024,
+            };
+            render_ui_to_png(
+                &ctx,
+                560,
+                320,
+                &out_dir.join("properties_dialog.png"),
+                |ui| {
+                    let p = *theme::palette();
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_canvas)
+                                .inner_margin(egui::Margin::same(12)),
+                        )
+                        .show(ui, |ui| {
+                            let _ = draw_properties(ui, &p, &mut props);
+                        });
+                },
+            )
+            .unwrap();
+        }
+
+        // 6. Add URL Dialog
+        {
+            let ctx = egui::Context::default();
+            let mut form = hyperfetch::gui::dialogs::AddUrlForm::default();
+            render_ui_to_png(
+                &ctx,
+                ADD_URL_DIALOG_WIDTH as u32,
+                420,
+                &out_dir.join("add_url_dialog.png"),
+                |ui| {
+                    let p = *theme::palette();
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_canvas)
+                                .inner_margin(egui::Margin::same(12)),
+                        )
+                        .show(ui, |ui| {
+                            let _ = hyperfetch::gui::dialogs::draw_add_url(ui, &p, &mut form);
+                        });
+                },
+            )
+            .unwrap();
+        }
+
+        // 7. Custom Speed Limit Dialog (KB/s + MB/s toggles)
+        {
+            use hyperfetch::app::manager::DownloadManager;
+            use hyperfetch::gui::app::HyperFetchApp;
+            use std::sync::Arc;
+            let ctx = egui::Context::default();
+            let dir = super::scratch("vis_custom_speed");
+            let cfg = AppConfig {
+                base_download_dir: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let mgr = Arc::new(DownloadManager::new(cfg.clone(), dir));
+            let mut app = HyperFetchApp::new(mgr, cfg, false, None);
+            app.handle_tray_event(hyperfetch::gui::tray::TrayCommand::SetSpeedLimit(2048));
+            render_ui_to_png(
+                &ctx,
+                540,
+                260,
+                &out_dir.join("custom_speed_dialog.png"),
+                |ui| {
+                    let p = *theme::palette();
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(p.bg_canvas))
+                        .show(ui, |ui| {
+                            let mut input = "2048".to_string();
+                            let mut mbps = false;
+                            hyperfetch::gui::widgets::card(
+                                ui,
+                                &p,
+                                12.0,
+                                p.bg_surface,
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Set global bandwidth cap across all active downloads.")
+                                            .size(12.0)
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.selectable_value(&mut mbps, true, "MB/s");
+                            ui.selectable_value(&mut mbps, false, "KB/s");
+                            ui.add_space(6.0);
+                            let field_w = ui.available_width().max(120.0);
+                            hyperfetch::gui::widgets::text_field_sized(
+                                ui,
+                                &p,
+                                "0 = Unlimited (e.g. 1500 or 2.5)",
+                                &mut input,
+                                field_w,
+                            );
+                        });
+                    });
+                },
+            );
+        });
+                },
+            )
+            .unwrap();
+        }
+
+        // 8. Progress 16 Segments (work-stealing + ScrollArea)
+        let mut item_16 = DownloadItem::new("https://releases.ubuntu.com/24.04/ubuntu-16seg.iso");
+        item_16.id = "vis-prog-16".into();
+        item_16.file_name = "[Kusonime] JBASBR 01-12 1080p.rar".into();
+        item_16.status = status::ERROR.into();
+        item_16.total_bytes = 1600 * 1024 * 1024;
+        item_16.downloaded_bytes = 1040 * 1024 * 1024;
+        item_16.max_connections = 8;
+        item_16.expected_hash = Some(format!("sha256:{}", "b".repeat(64)));
+        item_16.sha256 = Some("c".repeat(64));
+        item_16.error_message = Some(
+            "HTTP 403 Forbidden: token expired while fetching segment #12. Click Refresh Download Address to supply a fresh session URL."
+                .into(),
+        );
+        let order_16 = [1, 3, 5, 7, 9, 11, 13, 15, 2, 4, 6, 8, 10, 12, 14, 16];
+        item_16.segments = order_16
+            .into_iter()
+            .map(|id| {
+                let s = (id as i64 - 1) * 100 * 1024 * 1024;
+                let e = id as i64 * 100 * 1024 * 1024 - 1;
+                SegmentState {
+                    id,
+                    start_byte: s,
+                    current_byte: if id % 2 == 0 { e + 1 } else { s + 55 * 1024 * 1024 },
+                    end_byte: e,
+                    status: if id % 2 == 0 {
+                        status::COMPLETED.into()
+                    } else {
+                        status::RECEIVING.into()
+                    },
+                    speed_bps: if id % 2 == 0 { 0.0 } else { 1_850_000.0 },
+                }
+            })
+            .collect();
+        {
+            let ctx = egui::Context::default();
+            let [w, h] = progress_popup_size(&item_16);
+            let mut state = UiState::new();
+            state.refresh(std::slice::from_ref(&item_16));
+            state.popup_for(&item_16);
+            render_ui_to_png(
+                &ctx,
+                w as u32,
+                h as u32,
+                &out_dir.join("progress_16_segments.png"),
+                |ui| {
+                    let p = *theme::palette();
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_canvas)
+                                .inner_margin(egui::Margin::same(14)),
+                        )
+                        .show(ui, |ui| {
+                            draw_task_window(ui, &mut state, &item_16);
+                        });
+                },
+            )
+            .unwrap();
+        }
+
+        // 9. Progress Min Size (600x460, solid outer scrollbar must not clip bars/buttons)
+        {
+            use hyperfetch::gui::app::PROGRESS_POPUP_MIN_SIZE;
+            let ctx = egui::Context::default();
+            let [w, h] = PROGRESS_POPUP_MIN_SIZE;
+            let mut state = UiState::new();
+            state.refresh(std::slice::from_ref(&item_16));
+            state.popup_for(&item_16);
+            render_ui_to_png(
+                &ctx,
+                w as u32,
+                h as u32,
+                &out_dir.join("progress_min_size.png"),
+                |ui| {
+                    let p = *theme::palette();
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_canvas)
+                                .inner_margin(egui::Margin::same(14)),
+                        )
+                        .show(ui, |ui| {
+                            draw_task_window(ui, &mut state, &item_16);
+                        });
+                },
+            )
+            .unwrap();
+        }
+
+        // 10. MainForm with 15 items (scrollbar visible, verifying table progress bars & footer)
+        {
+            use hyperfetch::app::manager::DownloadManager;
+            use hyperfetch::gui::app::{HyperFetchApp, WINDOW_SIZE};
+            use std::sync::Arc;
+            let ctx = egui::Context::default();
+            let dir = super::scratch("vis_main15");
+            let cfg = AppConfig {
+                base_download_dir: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            let mgr = Arc::new(DownloadManager::new(cfg.clone(), dir));
+            let items15: Vec<DownloadItem> = (0..15)
+                .map(|i| {
+                    let mut it = DownloadItem::new(&format!("https://example.com/file_{i}.zip"));
+                    it.id = format!("item-{i:02}");
+                    it.file_name = format!("Sample_Archive_Part_{i:02}_1080p.zip");
+                    it.category = "Compressed".into();
+                    it.total_bytes = 1_073_741_824;
+                    it.downloaded_bytes = (it.total_bytes * ((i as i64 * 7 + 15) % 101)) / 100;
+                    it.status = if i == 0 {
+                        status::DOWNLOADING.into()
+                    } else if i % 4 == 0 {
+                        status::COMPLETED.into()
+                    } else if i % 5 == 0 {
+                        status::VERIFYING.into()
+                    } else {
+                        status::PAUSED.into()
+                    };
+                    if it.status == status::DOWNLOADING {
+                        it.speed_bps = 4_500_000.0;
+                    }
+                    it.max_connections = 8;
+                    it.segments = (1..=8)
+                        .map(|s| SegmentState {
+                            id: s,
+                            start_byte: (s as i64 - 1) * 134_217_728,
+                            current_byte: (s as i64 - 1) * 134_217_728 + 60_000_000,
+                            end_byte: s as i64 * 134_217_728 - 1,
+                            status: status::RECEIVING.into(),
+                            speed_bps: 550_000.0,
+                        })
+                        .collect();
+                    it
+                })
+                .collect();
+            let mut app = HyperFetchApp::new(mgr, cfg, false, None)
+                .with_capture_items(items15, Some(0));
+            render_ui_to_png(
+                &ctx,
+                WINDOW_SIZE.0 as u32,
+                WINDOW_SIZE.1 as u32,
+                &out_dir.join("mainform_15_items.png"),
+                |ui| {
+                    app.draw_in(ui);
+                },
+            )
+            .unwrap();
+        }
+
+        // 11. Tombol Add URL (crop rapat untuk verifikasi AA badge & ikon vektor halus)
+        {
+            let ctx = egui::Context::default();
+            render_ui_to_png(
+                &ctx,
+                160,
+                64,
+                &out_dir.join("add_url_button.png"),
+                |ui| {
+                    let p = *theme::palette();
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_canvas)
+                                .inner_margin(egui::Margin::symmetric(16, 13)),
+                        )
+                        .show(ui, |ui| {
+                            let _ = hyperfetch::gui::widgets::add_url_pill_button(
+                                ui, &p, "Add URL",
+                            );
+                        });
+                },
+            )
+            .unwrap();
+        }
     }
 }
 

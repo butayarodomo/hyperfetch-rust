@@ -118,6 +118,8 @@ winit = { version = "0.30", default-features = false, features = ["x11"] }
 libc = "0.2"
 # System tray StatusNotifierItem / AppIndicator (pure Rust lewat zbus/tokio, tanpa GTK/C deps).
 ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio"] }
+# Query X11 _NET_WORKAREA / dimensi layar untuk pemusatan popup akurat meski root --tray tersembunyi.
+x11rb = { version = "0.13", default-features = false }
 
 [profile.release]
 opt-level = 3

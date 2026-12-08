@@ -260,6 +260,28 @@ pub fn capture_all(out_dir: &Path, ctx: &Context) -> Result<Vec<PathBuf>, String
     Ok(written)
 }
 
+/// Render UI arbitrer offscreen ke berkas PNG (dipakai verifikasi visual dialog & popup).
+pub fn render_ui_to_png(
+    ctx: &Context,
+    w: u32,
+    h: u32,
+    out_path: &Path,
+    draw: impl FnMut(&mut egui::Ui),
+) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("gagal membuat direktori {}: {e}", parent.display()))?;
+    }
+    ctx.set_pixels_per_point(1.0);
+    theme::install_fallback_fonts(ctx);
+    theme::apply_egui_visuals(ctx);
+    let mut textures = TextureStore::new();
+    let input = raw_input(w, h);
+    let output = ctx.run_ui(input, draw);
+    let rgba = rasterize(ctx, output, w, h, &mut textures)?;
+    save_png(&rgba, w, h, out_path)
+}
+
 /// Direktori kosong (tanpa `downloads.json`) supaya queue dashboard kosong — paritas
 /// `new MainForm(null)` di `Program.cs:125`.
 fn empty_queue_dir() -> Result<PathBuf, String> {

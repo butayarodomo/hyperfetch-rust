@@ -138,6 +138,36 @@ fn display_supports_window_hide(cc: &eframe::CreationContext<'_>) -> bool {
     }
 }
 
+/// State settle pasca-map untuk memusatkan jendela utama setelah WM/XWayland selesai
+/// memetakan dekorasi dan posisi awal.
+struct RootWindowSettle {
+    active: bool,
+    enforce_size: bool,
+    frames: u16,
+    center_ok_streak: u8,
+    started_at: std::time::Instant,
+}
+
+impl RootWindowSettle {
+    fn new(active: bool, enforce_size: bool) -> Self {
+        Self {
+            active,
+            enforce_size,
+            frames: 0,
+            center_ok_streak: 0,
+            started_at: std::time::Instant::now(),
+        }
+    }
+
+    fn start(&mut self, enforce_size: bool) {
+        self.active = true;
+        self.enforce_size = enforce_size;
+        self.frames = 0;
+        self.center_ok_streak = 0;
+        self.started_at = std::time::Instant::now();
+    }
+}
+
 /// Wrapper `eframe::App`: memompa tray + logika latar belakang baik saat window terlihat
 /// maupun saat tersembunyi (`--tray` atau setelah tombol X close-to-tray), dan menerjemahkan
 /// permintaan restore menjadi `ViewportCommand` (`RestoreFromTray`, C# `:611-619`).
@@ -167,33 +197,70 @@ struct GuiRunner {
     /// `true` bila start dengan `--tray`: saat pertama kali ditampilkan, pastikan ukuran &
     /// posisi window utama dipulihkan ke `WINDOW_SIZE` di tengah layar.
     needs_initial_restore_layout: bool,
-    /// Cek ukuran awal beberapa frame pertama saat window terlihat agar WM/XWayland tidak
-    /// mengecilkan jendela di bawah `WINDOW_MIN_SIZE`.
-    startup_size_check_frames: u8,
+    /// Loop settle ukuran + posisi tengah window utama saat tampil / dipulihkan dari tray.
+    root_settle: RootWindowSettle,
     /// Listener thread wake single-instance (Windows event / Unix socket).
     #[cfg(any(windows, unix))]
     wake_listener: Option<WakeListener>,
 }
 
 impl GuiRunner {
-    fn ensure_window_size_and_center(ctx: &egui::Context, force: bool) {
-        let too_small = ctx
-            .input(|i| i.viewport().inner_rect)
-            .is_some_and(|r| {
-                r.width() < WINDOW_SIZE.0 - 20.0 || r.height() < WINDOW_SIZE.1 - 20.0
-            });
-        if force || too_small {
+    fn step_root_window_settle(&mut self, ctx: &egui::Context) {
+        if !self.root_settle.active {
+            return;
+        }
+        if ctx.input(|i| i.pointer.any_down()) {
+            self.root_settle.active = false;
+            return;
+        }
+        let inner_rect = ctx.input(|i| i.viewport().inner_rect);
+        let outer_rect = ctx.input(|i| i.viewport().outer_rect);
+        let too_small = inner_rect.is_some_and(|r| {
+            r.width() < WINDOW_SIZE.0 - 20.0 || r.height() < WINDOW_SIZE.1 - 20.0
+        });
+        let target_size = if (self.root_settle.enforce_size && self.root_settle.frames < 8)
+            || too_small
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                 WINDOW_SIZE.0,
                 WINDOW_SIZE.1,
             )));
-            if let Some(mon_sz) = ctx.input(|i| i.viewport().monitor_size) {
-                if mon_sz.x > 0.0 && mon_sz.y > 0.0 {
-                    let x = ((mon_sz.x - WINDOW_SIZE.0) * 0.5).max(0.0);
-                    let y = ((mon_sz.y - WINDOW_SIZE.1) * 0.5).max(0.0);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
-                }
+            [WINDOW_SIZE.0, WINDOW_SIZE.1]
+        } else {
+            inner_rect
+                .map(|r| [r.width().max(WINDOW_MIN_SIZE.0), r.height().max(WINDOW_MIN_SIZE.1)])
+                .unwrap_or([WINDOW_SIZE.0, WINDOW_SIZE.1])
+        };
+
+        let chrome_pad = hyperfetch::gui::app::viewport_chrome_pad(outer_rect, inner_rect);
+        let work = hyperfetch::gui::app::monitor_work_area_points(ctx, true, None);
+        let target = hyperfetch::gui::app::centered_popup_position_with_chrome(
+            work,
+            target_size,
+            chrome_pad,
+            None,
+        );
+        let close_enough = outer_rect
+            .is_some_and(|r| (r.min.x - target.x).abs() <= 2.0 && (r.min.y - target.y).abs() <= 2.0);
+        self.root_settle.frames = self.root_settle.frames.saturating_add(1);
+        let elapsed = self.root_settle.started_at.elapsed();
+
+        if close_enough {
+            if elapsed >= Duration::from_millis(180) && self.root_settle.frames >= 5 {
+                self.root_settle.center_ok_streak =
+                    self.root_settle.center_ok_streak.saturating_add(1);
             }
+        } else {
+            self.root_settle.center_ok_streak = 0;
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
+        }
+
+        if self.root_settle.center_ok_streak >= 3
+            || (self.root_settle.frames >= 36 && elapsed >= Duration::from_millis(600))
+        {
+            self.root_settle.active = false;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 
@@ -259,14 +326,13 @@ impl eframe::App for GuiRunner {
             if self.supports_window_hide {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
-            Self::ensure_window_size_and_center(ctx, self.needs_initial_restore_layout);
+            self.root_settle.start(self.needs_initial_restore_layout);
             self.needs_initial_restore_layout = false;
-            self.startup_size_check_frames = 5;
+            self.step_root_window_settle(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
-        } else if self.app.shell().ui.dashboard_visible() && self.startup_size_check_frames > 0 {
-            self.startup_size_check_frames -= 1;
-            Self::ensure_window_size_and_center(ctx, false);
+        } else if self.app.shell().ui.dashboard_visible() && self.root_settle.active {
+            self.step_root_window_settle(ctx);
         } else if self.supports_window_hide && !self.app.shell().ui.dashboard_visible() {
             if self.hide_enforce_frames > 0
                 || ctx.input(|i| i.viewport().visible()) == Some(true)
@@ -402,6 +468,7 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Hyperfetch")
+            .with_app_id("org.hyperfetch.app")
             .with_icon(Arc::new(egui::IconData {
                 rgba: app_icon_rgba,
                 width: icon_w,
@@ -435,6 +502,7 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
         "Hyperfetch",
         options,
         Box::new(move |cc| {
+            theme::install_fallback_fonts(&cc.egui_ctx);
             platform::attach_wgpu_diagnostics(cc.wgpu_render_state.as_ref());
             set_tray_wakeup(cc.egui_ctx.clone());
             let supports_window_hide = display_supports_window_hide(cc);
@@ -471,7 +539,7 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
                 hide_enforce_frames: if hidden && supports_window_hide { 3 } else { 0 },
                 supports_window_hide,
                 needs_initial_restore_layout: hidden,
-                startup_size_check_frames: if hidden { 0 } else { 5 },
+                root_settle: RootWindowSettle::new(!hidden, false),
                 #[cfg(any(windows, unix))]
                 wake_listener,
             }))

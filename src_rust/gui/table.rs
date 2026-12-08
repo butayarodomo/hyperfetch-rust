@@ -313,16 +313,18 @@ pub fn draw_table_interactive(
 
         let is_sorted = sort_column_for_index(i) == state.sort_column && state.sort_column.is_some();
         let clipped = ui.painter().with_clip_rect(cell_rect);
-        clipped.text(
-            Pos2::new(text_x, header_pill.center().y),
-            Align2::LEFT_CENTER,
-            *name,
-            header_font.clone(),
-            if is_sorted { p.accent_cyan } else { p.text_secondary },
+        let header_col = if is_sorted { p.accent_cyan } else { p.text_secondary };
+        let header_galley =
+            clipped.layout_no_wrap((*name).to_string(), header_font.clone(), header_col);
+        let header_w = header_galley.size().x;
+        clipped.galley(
+            Pos2::new(text_x, header_pill.center().y - header_galley.size().y * 0.5),
+            header_galley,
+            header_col,
         );
         if widths[i] >= 74.0 {
-            let icon_x = (x + widths[i] - 11.0).max(text_x + 42.0);
-            if icon_x + 5.0 < x + widths[i] {
+            let icon_x = x + widths[i] - 11.0;
+            if text_x + header_w + 6.0 <= icon_x - 5.0 && icon_x + 5.0 < x + widths[i] {
                 if is_sorted {
                     let sym = if state.sort_ascending { "▲" } else { "▼" };
                     clipped.text(
@@ -505,19 +507,24 @@ pub fn draw_table_interactive(
 
                             // Teks 2 baris: nama file + subjudul kategori ringkas.
                             let tx = cx + 54.0;
-                            painter.text(
+                            let name_max_w = (widths[i] - 54.0 - PAD).max(16.0);
+                            paint_cell_text_fit(
+                                &painter,
                                 Pos2::new(tx, pill_rect.center().y - 7.0),
-                                Align2::LEFT_CENTER,
+                                name_max_w,
                                 &cells[0],
-                                name_font.clone(),
+                                name_font.clone().size,
                                 p.text_primary,
+                                false,
                             );
-                            painter.text(
+                            paint_cell_text_fit(
+                                &painter,
                                 Pos2::new(tx, pill_rect.center().y + 8.0),
-                                Align2::LEFT_CENTER,
+                                name_max_w,
                                 icons::file_category_label(&item.category),
-                                sub_font.clone(),
+                                sub_font.clone().size,
                                 p.text_muted,
+                                false,
                             );
                         }
                         2 => {
@@ -541,23 +548,27 @@ pub fn draw_table_interactive(
                             } else {
                                 cells[2].clone()
                             };
-                            painter.text(
+                            paint_cell_text_fit(
+                                &painter,
                                 Pos2::new(cx + 20.0, pill_rect.center().y),
-                                Align2::LEFT_CENTER,
+                                (widths[i] - 20.0 - PAD).max(12.0),
                                 &status_text,
-                                cell_font.clone(),
+                                cell_font.clone().size,
                                 label_col,
+                                true,
                             );
                         }
                         3 => {
                             // Kolom Progress: teks % di atas pil bar gradien cyan -> purple.
                             let tx = cx + PAD;
-                            painter.text(
+                            paint_cell_text_fit(
+                                &painter,
                                 Pos2::new(tx, pill_rect.center().y - 6.5),
-                                Align2::LEFT_CENTER,
+                                (widths[i] - PAD * 2.0).max(12.0),
                                 &cells[3],
-                                FontId::proportional(11.0),
+                                11.0,
                                 p.text_primary,
+                                true,
                             );
 
                             let bar_w = (widths[i] - PAD * 2.0 - 4.0).max(18.0);
@@ -596,12 +607,14 @@ pub fn draw_table_interactive(
                             } else {
                                 p.text_muted
                             };
-                            painter.text(
+                            paint_cell_text_fit(
+                                &painter,
                                 Pos2::new(cx + PAD, pill_rect.center().y),
-                                Align2::LEFT_CENTER,
+                                (widths[i] - PAD * 2.0).max(12.0),
                                 &cells[4],
-                                cell_font.clone(),
+                                cell_font.clone().size,
                                 speed_col,
+                                true,
                             );
                         }
                         5 => {
@@ -610,30 +623,36 @@ pub fn draw_table_interactive(
                             } else {
                                 p.text_secondary
                             };
-                            painter.text(
+                            paint_cell_text_fit(
+                                &painter,
                                 Pos2::new(cx + PAD, pill_rect.center().y),
-                                Align2::LEFT_CENTER,
+                                (widths[i] - PAD * 2.0).max(12.0),
                                 &cells[5],
-                                cell_font.clone(),
+                                cell_font.clone().size,
                                 col,
+                                true,
                             );
                         }
                         7 => {
-                            painter.text(
+                            paint_cell_text_fit(
+                                &painter,
                                 Pos2::new(cx + PAD, pill_rect.center().y),
-                                Align2::LEFT_CENTER,
+                                (widths[i] - PAD * 2.0).max(12.0),
                                 &cells[7],
-                                cell_font.clone(),
+                                cell_font.clone().size,
                                 p.text_muted,
+                                true,
                             );
                         }
                         _ => {
-                            painter.text(
+                            paint_cell_text_fit(
+                                &painter,
                                 Pos2::new(cx + PAD, pill_rect.center().y),
-                                Align2::LEFT_CENTER,
+                                (widths[i] - PAD * 2.0).max(12.0),
                                 &cells[i],
-                                cell_font.clone(),
+                                cell_font.clone().size,
                                 p.text_secondary,
+                                true,
                             );
                         }
                     }
@@ -648,4 +667,70 @@ pub fn draw_table_interactive(
     }
 
     (event, ctx_action)
+}
+
+fn truncate_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    if full.size().x <= max_w || text.is_empty() {
+        return full;
+    }
+    let indices: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
+    let mut lo = 0usize;
+    let mut hi = indices.len();
+    let mut best = painter.layout_no_wrap("…".to_string(), font.clone(), color);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let end = if mid == indices.len() {
+            text.len()
+        } else {
+            indices[mid]
+        };
+        let candidate = format!("{}…", &text[..end]);
+        let g = painter.layout_no_wrap(candidate, font.clone(), color);
+        if g.size().x <= max_w {
+            best = g;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+fn paint_cell_text_fit(
+    painter: &egui::Painter,
+    left_center: Pos2,
+    max_w: f32,
+    text: &str,
+    base_size: f32,
+    color: Color32,
+    allow_shrink: bool,
+) {
+    if text.is_empty() || max_w <= 2.0 {
+        return;
+    }
+    let base_font = FontId::proportional(base_size);
+    let galley = painter.layout_no_wrap(text.to_string(), base_font.clone(), color);
+    let final_galley = if galley.size().x <= max_w {
+        galley
+    } else if allow_shrink {
+        let scaled = (base_size * (max_w / galley.size().x.max(1.0))).clamp(9.5, base_size);
+        let small_font = FontId::proportional(scaled);
+        let sg = painter.layout_no_wrap(text.to_string(), small_font.clone(), color);
+        if sg.size().x <= max_w {
+            sg
+        } else {
+            truncate_to_width(painter, text, &small_font, color, max_w)
+        }
+    } else {
+        truncate_to_width(painter, text, &base_font, color, max_w)
+    };
+    let pos = Pos2::new(left_center.x, left_center.y - final_galley.size().y * 0.5);
+    painter.galley(pos, final_galley, color);
 }

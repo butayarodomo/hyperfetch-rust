@@ -95,8 +95,9 @@ pub fn clamp_ratio(r: f32) -> f32 {
 /// radius `METER_HEIGHT * 0.5`, track `bg_elevated`, isi `accent_on_surface`.
 pub fn meter_rule(ui: &mut egui::Ui, p: &theme::Palette, ratio: f32) {
     let r = clamp_ratio(ratio);
+    let w = ui.available_width().max(1.0);
     let (rect, _resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), theme::METER_HEIGHT),
+        egui::vec2(w, theme::METER_HEIGHT),
         Sense::hover(),
     );
     gradient_meter(
@@ -159,6 +160,31 @@ pub fn text_field(ui: &mut egui::Ui, p: &theme::Palette, hint: &str, text: &mut 
         });
 }
 
+/// Kotak teks satu baris berlebar eksplisit untuk tata letak horizontal bersama kontrol lain.
+pub fn text_field_sized(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    hint: &str,
+    text: &mut String,
+    width: f32,
+) {
+    let inner_w = (width - 24.0).max(40.0);
+    egui::Frame::new()
+        .fill(p.bg_canvas)
+        .stroke(egui::Stroke::new(1.0, p.border_subtle))
+        .corner_radius(theme::RADIUS_TEXT_BOX)
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .hint_text(hint)
+                    .frame(egui::Frame::NONE)
+                    .text_color(p.text_primary)
+                    .desired_width(inner_w),
+            );
+        });
+}
+
 /// Pil meteran progres dengan gradien horizontal (cyan -> purple saat aktif, atau
 /// warna solid saat completed/paused).
 pub fn gradient_meter(
@@ -170,6 +196,9 @@ pub fn gradient_meter(
     track: Color32,
     border: Option<Color32>,
 ) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
     let radius = rect.height() * 0.5;
     painter.rect_filled(rect, radius, track);
     if let Some(stroke_col) = border {
@@ -235,8 +264,9 @@ pub fn verifying_meter(
 
 /// Versi penuh `meter_rule` dengan animasi shimmer untuk status `Verifying`.
 pub fn verifying_meter_rule(ui: &mut egui::Ui, p: &theme::Palette, time_secs: f64) {
+    let w = ui.available_width().max(1.0);
     let (rect, _resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), theme::METER_HEIGHT),
+        egui::vec2(w, theme::METER_HEIGHT),
         Sense::hover(),
     );
     verifying_meter(ui.painter(), rect, p, time_secs, Some(p.border_subtle));
@@ -300,7 +330,7 @@ pub fn add_url_pill_button(ui: &mut egui::Ui, p: &theme::Palette, label: &str) -
     painter.rect_stroke(rect, r, Stroke::new(1.0, border), egui::StrokeKind::Inside);
 
     // Ikon link di kiri.
-    let link_rect = Rect::from_center_size(Pos2::new(rect.min.x + 18.0, rect.center().y), vec2(14.0, 14.0));
+    let link_rect = Rect::from_center_size(Pos2::new(rect.min.x + 18.0, rect.center().y), vec2(15.0, 15.0));
     icons::draw_icon(painter, link_rect, "link", p.accent_cyan);
 
     // Label teks "Add URL".
@@ -313,16 +343,17 @@ pub fn add_url_pill_button(ui: &mut egui::Ui, p: &theme::Palette, label: &str) -
         p.text_primary,
     );
 
-    // Badge gradien cyan -> purple di kanan dengan ikon awan unduh.
-    let badge_rect = Rect::from_min_max(
-        Pos2::new(rect.max.x - 36.0, rect.min.y + 4.0),
-        Pos2::new(rect.max.x - 4.0, rect.max.y - 4.0),
+    // Badge gradien cyan -> purple berbentuk lingkaran presisi (30x30) dengan ikon awan unduh.
+    let badge_size = (rect.height() - 8.0).max(20.0);
+    let badge_rect = Rect::from_center_size(
+        Pos2::new(rect.max.x - 4.0 - badge_size * 0.5, rect.center().y),
+        vec2(badge_size, badge_size),
     );
     let left_col = if hovered { brighten(p.accent_cyan, 0.10) } else { p.accent_cyan };
     let right_col = if hovered { brighten(p.accent_purple, 0.10) } else { p.accent_purple };
-    icons::paint_gradient_rounded_rect(painter, badge_rect, badge_rect.height() * 0.5, left_col, right_col);
+    icons::paint_gradient_rounded_rect(painter, badge_rect, badge_size * 0.5, left_col, right_col);
 
-    let cloud_rect = Rect::from_center_size(badge_rect.center(), vec2(16.0, 16.0));
+    let cloud_rect = Rect::from_center_size(badge_rect.center(), vec2(17.0, 17.0));
     icons::draw_icon(painter, cloud_rect, "cloud_down", Color32::WHITE);
 
     resp
@@ -337,7 +368,11 @@ pub fn icon_toolbar_button(
     accent: Option<Color32>,
     enabled: bool,
 ) -> Response {
-    let w = (label.len() as f32 * 6.4 + 20.0).clamp(62.0, 92.0);
+    let label_font = FontId::proportional(10.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), label_font.clone(), Color32::WHITE);
+    let w = (galley.size().x + 20.0).max(62.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 42.0), sense);
     let hovered = enabled && resp.hovered();
@@ -375,7 +410,7 @@ pub fn icon_toolbar_button(
         Pos2::new(rect.center().x, rect.max.y - 10.0),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(10.5),
+        label_font,
         text_col,
     );
 
@@ -405,103 +440,128 @@ pub fn segment_strip_animated(
     item: Option<&DownloadItem>,
     time_secs: f64,
 ) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
     let radius = (rect.height() * 0.5).min(6.0);
     painter.rect_filled(rect, radius, p.bg_elevated);
+
+    if let Some(item) = item {
+        let inner = rect.shrink(1.0);
+        if inner.width() > 2.0 && inner.height() > 2.0 {
+            if item.status == status::VERIFYING {
+                verifying_meter(painter, inner, p, time_secs, None);
+                let parts = item.segments.len().max(item.max_connections.max(1) as usize);
+                for i in 1..parts {
+                    let x = inner.min.x + inner.width() * (i as f32 / parts as f32);
+                    painter.line_segment(
+                        [Pos2::new(x, inner.min.y + 1.0), Pos2::new(x, inner.max.y - 1.0)],
+                        Stroke::new(1.0, p.bg_canvas),
+                    );
+                }
+            } else if item.status == status::COMPLETED {
+                icons::paint_gradient_rounded_rect(
+                    painter,
+                    inner,
+                    inner.height() * 0.5,
+                    p.accent_success,
+                    p.accent_success,
+                );
+                // Tetap tampilkan sekat antar segmen agar partisi terlihat.
+                let parts = item.segments.len().max(item.max_connections.max(1) as usize);
+                for i in 1..parts {
+                    let x = inner.min.x + inner.width() * (i as f32 / parts as f32);
+                    painter.line_segment(
+                        [Pos2::new(x, inner.min.y + 1.0), Pos2::new(x, inner.max.y - 1.0)],
+                        Stroke::new(1.0, p.bg_canvas),
+                    );
+                }
+            } else {
+                let total = item.total_bytes.max(0);
+                if item.segments.is_empty() || total <= 0 {
+                    if item.progress_percent() > 0.0 {
+                        let ratio = (item.progress_percent() as f32 / 100.0).clamp(0.0, 1.0);
+                        gradient_meter(
+                            painter,
+                            inner,
+                            ratio,
+                            p.accent_cyan,
+                            p.accent_purple,
+                            p.bg_elevated,
+                            None,
+                        );
+                    }
+                } else {
+                    let running =
+                        item.status == status::DOWNLOADING || item.status == status::CONNECTING;
+                    let total_f = total as f32;
+                    let clipped = painter.with_clip_rect(inner);
+                    let inner_r = (inner.height() * 0.5).min(5.0).round() as u8;
+                    for (idx, seg) in item.segments.iter().enumerate() {
+                        let seg_len = seg.total_bytes().max(1) as f32;
+                        let x0 = (inner.min.x
+                            + (seg.start_byte.max(0) as f32 / total_f) * inner.width())
+                        .clamp(inner.min.x, inner.max.x);
+                        let x1 = (inner.min.x
+                            + ((seg.end_byte + 1).min(total) as f32 / total_f) * inner.width())
+                        .clamp(x0, inner.max.x);
+                        let sw = (x1 - x0).max(0.0);
+                        let done_ratio = (seg.downloaded_bytes() as f32 / seg_len).clamp(0.0, 1.0);
+                        let seg_done = seg.is_complete();
+
+                        if sw > 0.0 && done_ratio > 0.0 {
+                            let fw = (sw * done_ratio).max(2.0).min(sw);
+                            let fx1 = (x0 + fw).min(inner.max.x);
+                            let fill = Rect::from_min_max(
+                                Pos2::new(x0, inner.min.y),
+                                Pos2::new(fx1, inner.max.y),
+                            );
+                            let col = if seg_done || !running {
+                                p.accent_success
+                            } else {
+                                p.accent_cyan
+                            };
+                            let left_r = if x0 <= inner.min.x + 1.0 { inner_r } else { 2 };
+                            let right_r = if fx1 >= inner.max.x - 1.0 { inner_r } else { 2 };
+                            let cr = egui::CornerRadius {
+                                nw: left_r,
+                                sw: left_r,
+                                ne: right_r,
+                                se: right_r,
+                            };
+                            clipped.rect_filled(fill, cr, col);
+
+                            // Ujung aktif sedang menerima byte -> tip lime/amber.
+                            if running && !seg_done && fw > 5.0 {
+                                let tip = Rect::from_min_max(
+                                    Pos2::new((fx1 - 4.0).max(x0), inner.min.y),
+                                    Pos2::new(fx1, inner.max.y),
+                                );
+                                clipped.rect_filled(tip, 1.5, p.accent_paused);
+                            }
+                        }
+
+                        if idx > 0 && x0 > inner.min.x + 1.0 && x0 < inner.max.x - 1.0 {
+                            clipped.line_segment(
+                                [
+                                    Pos2::new(x0, inner.min.y + 1.0),
+                                    Pos2::new(x0, inner.max.y - 1.0),
+                                ],
+                                Stroke::new(1.0, p.bg_canvas),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     painter.rect_stroke(
         rect,
         radius,
         Stroke::new(1.0, p.border_subtle),
         egui::StrokeKind::Inside,
     );
-
-    let Some(item) = item else {
-        return;
-    };
-
-    let inner = rect.shrink(1.0);
-    if inner.width() <= 2.0 || inner.height() <= 2.0 {
-        return;
-    }
-
-    if item.status == status::VERIFYING {
-        verifying_meter(painter, inner, p, time_secs, None);
-        let parts = item.segments.len().max(item.max_connections.max(1) as usize);
-        for i in 1..parts {
-            let x = inner.min.x + inner.width() * (i as f32 / parts as f32);
-            painter.line_segment(
-                [Pos2::new(x, inner.min.y + 1.0), Pos2::new(x, inner.max.y - 1.0)],
-                Stroke::new(1.0, p.bg_canvas),
-            );
-        }
-        return;
-    }
-
-    if item.status == status::COMPLETED {
-        icons::paint_gradient_rounded_rect(
-            painter,
-            inner,
-            inner.height() * 0.5,
-            p.accent_success,
-            p.accent_success,
-        );
-        // Tetap tampilkan sekat antar segmen agar partisi terlihat.
-        let parts = item.segments.len().max(item.max_connections.max(1) as usize);
-        for i in 1..parts {
-            let x = inner.min.x + inner.width() * (i as f32 / parts as f32);
-            painter.line_segment(
-                [Pos2::new(x, inner.min.y + 1.0), Pos2::new(x, inner.max.y - 1.0)],
-                Stroke::new(1.0, p.bg_canvas),
-            );
-        }
-        return;
-    }
-
-    let total = item.total_bytes.max(0);
-    if item.segments.is_empty() || total <= 0 {
-        if item.progress_percent() > 0.0 {
-            let ratio = (item.progress_percent() as f32 / 100.0).clamp(0.0, 1.0);
-            gradient_meter(painter, inner, ratio, p.accent_cyan, p.accent_purple, p.bg_elevated, None);
-        }
-        return;
-    }
-
-    let running = item.status == status::DOWNLOADING || item.status == status::CONNECTING;
-    let total_f = total as f32;
-    for (idx, seg) in item.segments.iter().enumerate() {
-        let seg_len = seg.total_bytes().max(1) as f32;
-        let x0 = inner.min.x + (seg.start_byte.max(0) as f32 / total_f) * inner.width();
-        let x1 = inner.min.x + ((seg.end_byte + 1).min(total) as f32 / total_f) * inner.width();
-        let sw = (x1 - x0).max(1.0);
-        let done_ratio = (seg.downloaded_bytes() as f32 / seg_len).clamp(0.0, 1.0);
-        let seg_done = seg.is_complete();
-
-        if done_ratio > 0.0 {
-            let fw = (sw * done_ratio).max(2.0).min(sw);
-            let fill = Rect::from_min_max(Pos2::new(x0, inner.min.y), Pos2::new(x0 + fw, inner.max.y));
-            let col = if seg_done || !running {
-                p.accent_success
-            } else {
-                p.accent_cyan
-            };
-            painter.rect_filled(fill, 2.0, col);
-
-            // Ujung aktif sedang menerima byte -> tip lime/amber.
-            if running && !seg_done && fw > 5.0 {
-                let tip = Rect::from_min_max(
-                    Pos2::new((x0 + fw - 4.0).max(x0), inner.min.y),
-                    Pos2::new(x0 + fw, inner.max.y),
-                );
-                painter.rect_filled(tip, 1.5, p.accent_paused);
-            }
-        }
-
-        if idx > 0 {
-            painter.line_segment(
-                [Pos2::new(x0, inner.min.y + 1.0), Pos2::new(x0, inner.max.y - 1.0)],
-                Stroke::new(1.0, p.bg_canvas),
-            );
-        }
-    }
 }
 
 /// Tombol aksi berbentuk pil dengan ikon vektor opsional di kiri.

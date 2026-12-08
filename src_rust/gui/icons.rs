@@ -3,7 +3,7 @@
 //! Semua primitif disusun dari garis, lingkaran, poligon, dan `egui::Mesh` berwarna vertex
 //! agar identik baik saat dirender GPU (`wgpu`) maupun rasterizer CPU (`gui::capture`).
 
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, PI};
 
 use egui::epaint::{Color32, Mesh, PathShape, Pos2, Rect, Stroke, Vertex, WHITE_UV};
 use egui::{vec2, Painter};
@@ -18,7 +18,7 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 /// Menggambar persegi-panjang membulat dengan gradien horizontal lewat satu `egui::Mesh`
-/// (menggunakan kapsul sudut penuh ketika `radius >= rect.height() * 0.5`).
+/// berperifer halus dan feathering anti-alias 1 piksel fisik (setara `epaint` tessellator).
 pub fn paint_gradient_rounded_rect(
     painter: &Painter,
     rect: Rect,
@@ -34,68 +34,95 @@ pub fn paint_gradient_rounded_rect(
 
     let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
     let x0 = rect.min.x;
+    let y0 = rect.min.y;
     let x1 = rect.max.x;
-    let cy = rect.center().y;
-    let straight_half_h = (h * 0.5 - r).max(0.0);
+    let y1 = rect.max.y;
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
+    let half_aa = (0.5 / ppp).min(w * 0.25).min(h * 0.25);
 
-    let mut xs = Vec::with_capacity(20);
-    if r > 0.25 {
-        const CAP_STEPS: usize = 6;
-        for i in 0..=CAP_STEPS {
-            let a = (i as f32 / CAP_STEPS as f32) * FRAC_PI_2;
-            xs.push((x0 + r - r * a.cos()).clamp(x0, x1));
+    let mut points: Vec<(Pos2, egui::Vec2)> = Vec::new();
+    let push_pt = |pts: &mut Vec<(Pos2, egui::Vec2)>, pos: Pos2, n: egui::Vec2| {
+        if let Some((last, _)) = pts.last() {
+            if (*last - pos).length_sq() < 1e-4 {
+                return;
+            }
         }
-        for i in 0..=CAP_STEPS {
-            let a = (i as f32 / CAP_STEPS as f32) * FRAC_PI_2;
-            xs.push((x1 - r + r * a.sin()).clamp(x0, x1));
+        pts.push((pos, n));
+    };
+
+    if r > 0.25 {
+        let steps = ((r * 1.5).ceil() as usize).clamp(10, 24);
+        let corners = [
+            (Pos2::new(x1 - r, y0 + r), -FRAC_PI_2, 0.0),
+            (Pos2::new(x1 - r, y1 - r), 0.0, FRAC_PI_2),
+            (Pos2::new(x0 + r, y1 - r), FRAC_PI_2, PI),
+            (Pos2::new(x0 + r, y0 + r), PI, 3.0 * FRAC_PI_2),
+        ];
+        for (center, a0, a1) in corners {
+            for i in 0..=steps {
+                let a = a0 + (a1 - a0) * (i as f32 / steps as f32);
+                let (sin, cos) = a.sin_cos();
+                let n = vec2(cos, sin);
+                let pos = center + n * r;
+                push_pt(&mut points, pos, n);
+            }
+        }
+        if points.len() > 2 {
+            let first = points[0].0;
+            let last = points[points.len() - 1].0;
+            if (last - first).length_sq() < 1e-4 {
+                points.pop();
+            }
         }
     } else {
-        xs.push(x0);
-        xs.push(x1);
+        points.push((Pos2::new(x0, y0), vec2(-1.0, -1.0)));
+        points.push((Pos2::new(x1, y0), vec2(1.0, -1.0)));
+        points.push((Pos2::new(x1, y1), vec2(1.0, 1.0)));
+        points.push((Pos2::new(x0, y1), vec2(-1.0, 1.0)));
     }
 
-    xs.sort_by(|a, b| a.total_cmp(b));
-    xs.dedup_by(|a, b| (*a - *b).abs() < 0.05);
-    if xs.len() < 2 {
+    let n = points.len();
+    if n < 3 {
         return;
     }
 
     let mut mesh = Mesh::default();
-    for &x in &xs {
-        let dx_left = (x0 + r - x).max(0.0);
-        let dx_right = (x - (x1 - r)).max(0.0);
-        let dx = dx_left.max(dx_right);
-        let corner_h = if r > 0.0 {
-            (r * r - dx * dx).max(0.0).sqrt()
-        } else {
-            0.0
-        };
-        let half_h = straight_half_h + corner_h;
-        let t = ((x - x0) / w).clamp(0.0, 1.0);
-        let col = lerp_color(left, right, t);
+    mesh.vertices.reserve(1 + n * 2);
+    mesh.indices.reserve(n * 9);
 
+    mesh.vertices.push(Vertex {
+        pos: rect.center(),
+        uv: WHITE_UV,
+        color: lerp_color(left, right, 0.5),
+    });
+
+    for &(pos, normal) in &points {
+        let pos_inner = pos - normal * half_aa;
+        let pos_outer = pos + normal * half_aa;
+        let t = ((pos_inner.x - x0) / w).clamp(0.0, 1.0);
+        let col = lerp_color(left, right, t);
         mesh.vertices.push(Vertex {
-            pos: Pos2::new(x, cy - half_h),
+            pos: pos_inner,
             uv: WHITE_UV,
             color: col,
         });
         mesh.vertices.push(Vertex {
-            pos: Pos2::new(x, cy + half_h),
+            pos: pos_outer,
             uv: WHITE_UV,
-            color: col,
+            color: Color32::TRANSPARENT,
         });
     }
 
-    for i in 0..(xs.len() - 1) {
-        let base = (i * 2) as u32;
-        mesh.indices.extend_from_slice(&[
-            base,
-            base + 1,
-            base + 3,
-            base,
-            base + 3,
-            base + 2,
-        ]);
+    for k in 0..n {
+        let next = (k + 1) % n;
+        let i0 = 1 + (k * 2) as u32;
+        let o0 = i0 + 1;
+        let i1 = 1 + (next * 2) as u32;
+        let o1 = i1 + 1;
+        // Segitiga isi bagian dalam (fan dari pusat).
+        mesh.indices.extend_from_slice(&[0, i0, i1]);
+        // Pita feathering anti-alias luar (1 piksel fisik).
+        mesh.indices.extend_from_slice(&[i0, o0, o1, i0, o1, i1]);
     }
 
     painter.add(egui::Shape::mesh(mesh));
@@ -127,6 +154,11 @@ pub fn file_category_label(category: &str) -> &str {
     }
 }
 
+#[inline]
+fn stroke_rounded_cap(painter: &Painter, p: Pos2, sw: f32, color: Color32) {
+    painter.circle_filled(p, sw * 0.5, color);
+}
+
 /// Gambar ikon vektor bersih tepat di dalam `rect` (koordinat dinormalkan `[0..1]`).
 pub fn draw_icon(painter: &Painter, rect: Rect, name: &str, color: Color32) {
     let s = rect.width().min(rect.height());
@@ -142,31 +174,89 @@ pub fn draw_icon(painter: &Painter, rect: Rect, name: &str, color: Color32) {
 
     match name {
         "link" => {
-            // Dua cincin tautan miring diagonal.
-            painter.line_segment([pt(0.22, 0.58), pt(0.46, 0.34)], stroke);
-            painter.line_segment([pt(0.54, 0.66), pt(0.78, 0.42)], stroke);
-            painter.line_segment([pt(0.36, 0.64), pt(0.64, 0.36)], stroke);
-            painter.circle_stroke(pt(0.32, 0.68), s * 0.14, stroke);
-            painter.circle_stroke(pt(0.68, 0.32), s * 0.14, stroke);
+            // Dua cincin rantai kapsul miring -45° dengan ujung membulat + penghubung tengah.
+            let diag = std::f32::consts::FRAC_1_SQRT_2;
+            let u = vec2(diag, -diag); // sumbu kanan-atas
+            let v = vec2(diag, diag);  // tegak lurus kanan-bawah
+            let link_r = s * 0.125;
+            let arm = s * 0.12;
+            let center = rect.center();
+
+            // Cincin kanan-atas
+            let tr_arc_c = center + u * (s * 0.17);
+            let mut tr_pts = Vec::with_capacity(14);
+            tr_pts.push(tr_arc_c - u * arm + v * link_r);
+            for i in 0..=8 {
+                let ang = PI * 0.25 - (i as f32 / 8.0) * PI;
+                let dir = vec2(ang.cos(), ang.sin());
+                tr_pts.push(tr_arc_c + dir * link_r);
+            }
+            tr_pts.push(tr_arc_c - u * arm - v * link_r);
+            let tr_start = *tr_pts.first().unwrap();
+            let tr_end = *tr_pts.last().unwrap();
+            painter.add(PathShape::line(tr_pts, stroke));
+            stroke_rounded_cap(painter, tr_start, sw, color);
+            stroke_rounded_cap(painter, tr_end, sw, color);
+
+            // Cincin kiri-bawah
+            let bl_arc_c = center - u * (s * 0.17);
+            let mut bl_pts = Vec::with_capacity(14);
+            bl_pts.push(bl_arc_c + u * arm - v * link_r);
+            for i in 0..=8 {
+                let ang = PI * 1.25 - (i as f32 / 8.0) * PI;
+                let dir = vec2(ang.cos(), ang.sin());
+                bl_pts.push(bl_arc_c + dir * link_r);
+            }
+            bl_pts.push(bl_arc_c + u * arm + v * link_r);
+            let bl_start = *bl_pts.first().unwrap();
+            let bl_end = *bl_pts.last().unwrap();
+            painter.add(PathShape::line(bl_pts, stroke));
+            stroke_rounded_cap(painter, bl_start, sw, color);
+            stroke_rounded_cap(painter, bl_end, sw, color);
+
+            // Batang penghubung diagonal tengah.
+            let b0 = center - u * (s * 0.10);
+            let b1 = center + u * (s * 0.10);
+            painter.line_segment([b0, b1], stroke);
+            stroke_rounded_cap(painter, b0, sw, color);
+            stroke_rounded_cap(painter, b1, sw, color);
         }
         "cloud_down" => {
-            // Garis awan terbuka + panah unduh di tengah (jelas di atas badge gradien).
-            let arc = vec![
-                pt(0.32, 0.64),
-                pt(0.18, 0.64),
-                pt(0.16, 0.48),
-                pt(0.28, 0.36),
-                pt(0.42, 0.24),
-                pt(0.62, 0.24),
-                pt(0.74, 0.38),
-                pt(0.84, 0.48),
-                pt(0.82, 0.64),
-                pt(0.68, 0.64),
-            ];
-            painter.add(PathShape::line(arc, stroke));
-            painter.line_segment([pt(0.50, 0.44), pt(0.50, 0.80)], stroke);
-            painter.line_segment([pt(0.34, 0.66), pt(0.50, 0.82)], stroke);
-            painter.line_segment([pt(0.66, 0.66), pt(0.50, 0.82)], stroke);
+            // Garis awan halus multi-busur + panah unduh dengan cap membulat.
+            let csw = (s * 0.105).clamp(1.35, 2.0);
+            let cstroke = Stroke::new(csw, color);
+            let mut cloud = Vec::with_capacity(28);
+            // Lobe kiri
+            for i in 0..=8 {
+                let a = 0.40 * PI + (0.88 * PI) * (i as f32 / 8.0);
+                cloud.push(pt(0.30 + 0.14 * a.cos(), 0.54 + 0.14 * a.sin()));
+            }
+            // Kubah atas
+            for i in 0..=10 {
+                let a = 1.04 * PI + (0.88 * PI) * (i as f32 / 10.0);
+                cloud.push(pt(0.49 + 0.18 * a.cos(), 0.39 + 0.18 * a.sin()));
+            }
+            // Lobe kanan
+            for i in 0..=8 {
+                let a = -0.42 * PI + (1.02 * PI) * (i as f32 / 8.0);
+                cloud.push(pt(0.71 + 0.14 * a.cos(), 0.54 + 0.14 * a.sin()));
+            }
+            let c_start = *cloud.first().unwrap();
+            let c_end = *cloud.last().unwrap();
+            painter.add(PathShape::line(cloud, cstroke));
+            stroke_rounded_cap(painter, c_start, csw, color);
+            stroke_rounded_cap(painter, c_end, csw, color);
+
+            let shaft_top = pt(0.50, 0.44);
+            let apex = pt(0.50, 0.81);
+            let tip_l = pt(0.36, 0.66);
+            let tip_r = pt(0.64, 0.66);
+            painter.line_segment([shaft_top, apex], cstroke);
+            painter.add(PathShape::line(vec![tip_l, apex, tip_r], cstroke));
+            stroke_rounded_cap(painter, shaft_top, csw, color);
+            stroke_rounded_cap(painter, apex, csw, color);
+            stroke_rounded_cap(painter, tip_l, csw, color);
+            stroke_rounded_cap(painter, tip_r, csw, color);
         }
         "play" | "Start Queue" => {
             let tri = vec![pt(0.28, 0.20), pt(0.80, 0.50), pt(0.28, 0.80)];

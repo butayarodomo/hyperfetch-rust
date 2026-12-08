@@ -220,6 +220,46 @@ pub fn draw_task_window(ui: &mut egui::Ui, state: &mut UiState, item: &DownloadI
     let _ = draw_task_window_interactive(ui, state, item);
 }
 
+/// Tambahan tinggi dinamis di luar kartu dasar jendela progress (hash, error/verifying, note).
+pub fn progress_extra_height(item: &DownloadItem) -> f32 {
+    let mut extra = 0.0f32;
+    if item
+        .expected_hash
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        extra += 24.0;
+    }
+    if item
+        .sha256
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        extra += 24.0;
+    }
+    if item.status == status::PAUSED || item.status == status::ERROR {
+        extra += 26.0;
+    }
+    if let Some(err) = item
+        .error_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lines = (err.chars().count() as f32 / 72.0).ceil().clamp(1.0, 5.0);
+        extra += 26.0 + lines * 16.0;
+    } else if item.status == status::VERIFYING {
+        extra += 42.0;
+    } else if item
+        .restart_reason
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        extra += 24.0;
+    }
+    extra
+}
+
 /// Gambar jendela progress/completed dan kembalikan [`TaskWindowAction`]
 /// agar host app bisa menjalankan Pause/Resume, buka file/folder, atau menutup viewport.
 pub fn draw_task_window_interactive(
@@ -235,7 +275,28 @@ pub fn draw_task_window_interactive(
     if popup.completed_view {
         draw_completed_body(ui, state, item, &labels)
     } else {
-        draw_progress_body(ui, state, item, &popup, &labels)
+        let base_h = if popup.part_info_expanded {
+            460.0
+        } else {
+            296.0
+        };
+        let needed_h = base_h + progress_extra_height(item);
+        if ui.available_height() < needed_h {
+            let mut action = TaskWindowAction::None;
+            ui.scope(|ui| {
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                egui::ScrollArea::vertical()
+                    .id_salt(("progress_outer_scroll", &item.id))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        action = draw_progress_body(ui, state, item, &popup, &labels, true);
+                    });
+            });
+            action
+        } else {
+            draw_progress_body(ui, state, item, &popup, &labels, false)
+        }
     }
 }
 
@@ -292,6 +353,7 @@ fn draw_progress_body(
     item: &DownloadItem,
     popup: &PopupState,
     labels: &[&'static str],
+    in_outer_scroll: bool,
 ) -> TaskWindowAction {
     let p = theme::palette();
     let pct = item.progress_percent().clamp(0.0, 100.0);
@@ -368,6 +430,7 @@ fn draw_progress_body(
                                 egui::vec2(key_w, 18.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
+                                    ui.set_min_width(key_w);
                                     ui.label(
                                         egui::RichText::new(label)
                                             .size(11.5)
@@ -560,19 +623,26 @@ fn draw_progress_body(
                         .filter(|s| !s.is_empty())
                     {
                         meta_row(ui, "SHA-256:", &mut |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(sha)
-                                        .size(11.0)
-                                        .monospace()
-                                        .color(p.text_secondary),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(sha);
-                            if ui.small_button("Copy").clicked() {
-                                ui.ctx().copy_text(sha.to_string());
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(sha.to_string());
+                                }
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(sha)
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(p.text_secondary),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(sha);
+                                    },
+                                );
+                            });
                         });
                     }
 
@@ -664,7 +734,7 @@ fn draw_progress_body(
 
     if popup.part_info_expanded {
         ui.add_space(8.0);
-        draw_segment_table(ui, item);
+        draw_segment_table(ui, item, in_outer_scroll);
     }
 
     action
@@ -740,6 +810,7 @@ fn draw_completed_body(
                                 egui::vec2(key_w, 16.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
+                                    ui.set_min_width(key_w);
                                     ui.label(egui::RichText::new(k).size(11.0).color(p.text_muted));
                                 },
                             );
@@ -780,6 +851,7 @@ fn draw_completed_body(
                                 egui::vec2(78.0, 16.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
+                                    ui.set_min_width(78.0);
                                     ui.label(
                                         egui::RichText::new("SHA-256")
                                             .size(11.0)
@@ -787,19 +859,26 @@ fn draw_completed_body(
                                     );
                                 },
                             );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(sha)
-                                        .size(10.5)
-                                        .monospace()
-                                        .color(p.text_secondary),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(sha);
-                            if ui.small_button("Copy").clicked() {
-                                ui.ctx().copy_text(sha.to_string());
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Copy").clicked() {
+                                    ui.ctx().copy_text(sha.to_string());
+                                }
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(sha)
+                                                    .size(10.5)
+                                                    .monospace()
+                                                    .color(p.text_secondary),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(sha);
+                                    },
+                                );
+                            });
                         });
                     }
                 });
@@ -1016,7 +1095,7 @@ fn draw_action_buttons(
 
 /// Peta segmen live + tabel segmen zebra: header `SEGMENT_COLUMNS` + baris
 /// `segment_rows(item)`; bila tanpa segmen tampilkan `SEGMENTS_EMPTY_TEXT`.
-fn draw_segment_table(ui: &mut egui::Ui, item: &DownloadItem) {
+fn draw_segment_table(ui: &mut egui::Ui, item: &DownloadItem, in_outer_scroll: bool) {
     let p = theme::palette();
 
     widgets::card(ui, p, theme::RADIUS_SEGMENTS_CARD, p.bg_surface, |ui| {
@@ -1049,7 +1128,7 @@ fn draw_segment_table(ui: &mut egui::Ui, item: &DownloadItem) {
         widgets::segment_strip_animated(ui.painter(), strip_rect, p, Some(item), ui.input(|i| i.time));
         ui.add_space(8.0);
 
-        let inner_w = (ui.available_width() - 12.0).max(360.0);
+        let inner_w = (ui.available_width() - 28.0).max(320.0);
         let base_total: f32 = SEGMENT_COLUMNS.iter().map(|c| c.1).sum();
         let col_widths: [f32; 5] = SEGMENT_COLUMNS.map(|(_, w)| (w / base_total) * inner_w);
 
@@ -1089,51 +1168,61 @@ fn draw_segment_table(ui: &mut egui::Ui, item: &DownloadItem) {
             return;
         }
 
-        let scroll_h = ui.available_height().max(110.0);
-        egui::ScrollArea::vertical()
-            .id_salt(("segment_rows", &item.id))
-            .max_height(scroll_h)
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (ridx, row) in rows.iter().enumerate() {
-                    let row_bg = if ridx % 2 == 1 {
-                        p.bg_row_alt
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    };
-                    egui::Frame::new()
-                        .fill(row_bg)
-                        .inner_margin(egui::Margin::symmetric(6, 4))
-                        .show(ui, |ui| {
-                            ui.set_min_width(inner_w);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                for (i, w) in col_widths.iter().enumerate() {
-                                    let color = if i == 1 {
-                                        theme::status_accent(&row[i])
-                                    } else if i == 4 && row[i] != "-" && row[i] != "0 B/s" {
-                                        p.accent_cyan
-                                    } else {
-                                        p.text_primary
-                                    };
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(*w, 17.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.set_min_width(*w);
-                                            ui.label(
-                                                egui::RichText::new(row[i].clone())
-                                                    .size(11.5)
-                                                    .color(color),
-                                            );
-                                        },
-                                    );
-                                }
+        let scroll_h = if in_outer_scroll {
+            (rows.len() as f32 * 26.0 + 8.0).clamp(96.0, 180.0)
+        } else {
+            (ui.available_height() - 14.0).max(52.0)
+        };
+        ui.scope(|ui| {
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            egui::ScrollArea::vertical()
+                .id_salt(("segment_rows", &item.id))
+                .max_height(scroll_h)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (ridx, row) in rows.iter().enumerate() {
+                        let row_bg = if ridx % 2 == 1 {
+                            p.bg_row_alt
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        egui::Frame::new()
+                            .fill(row_bg)
+                            .inner_margin(egui::Margin::symmetric(6, 4))
+                            .show(ui, |ui| {
+                                ui.set_min_width(inner_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    for (i, w) in col_widths.iter().enumerate() {
+                                        let color = if i == 1 {
+                                            theme::status_accent(&row[i])
+                                        } else if i == 4 && row[i] != "-" && row[i] != "0 B/s" {
+                                            p.accent_cyan
+                                        } else {
+                                            p.text_primary
+                                        };
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(*w, 17.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(*w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(row[i].clone())
+                                                            .size(11.5)
+                                                            .color(color),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
                             });
-                        });
-                }
-            });
+                    }
+                });
+        });
     });
 }

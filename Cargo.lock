@@ -1495,6 +1495,7 @@ dependencies = [
  "windows",
  "winit",
  "winreg",
+ "x11rb",
  "zip",
 ]
 

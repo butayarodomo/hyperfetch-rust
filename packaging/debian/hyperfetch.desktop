@@ -9,5 +9,5 @@ Icon=hyperfetch
 Terminal=false
 Categories=Network;FileTransfer;
 StartupNotify=true
-StartupWMClass=Hyperfetch
+StartupWMClass=org.hyperfetch.app
 Keywords=download;manager;accelerator;http;

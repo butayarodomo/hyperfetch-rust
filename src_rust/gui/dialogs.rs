@@ -518,7 +518,7 @@ pub fn draw_capture_confirm(
         widgets::text_field(ui, p, "sha256:...", &mut form.expected_hash);
 
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 egui::RichText::new("Connections:")
                     .size(11.5)
@@ -536,7 +536,7 @@ pub fn draw_capture_confirm(
         });
     });
 
-    ui.add_space(8.0);
+    ui.add_space(10.0);
     let can_submit = !form.url.trim().is_empty();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -605,7 +605,7 @@ pub fn draw_add_url(
         widgets::text_field(ui, p, "sha256:...", &mut form.expected_hash);
 
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Connections").size(11.5).color(p.text_secondary));
             ui.add(
                 egui::DragValue::new(&mut form.connections)
@@ -724,10 +724,12 @@ pub fn draw_options(
                         egui::DragValue::new(&mut form.connections)
                             .range(MIN_CONNECTIONS..=MAX_CONNECTIONS),
                     );
-                    ui.add_space(12.0);
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Global speed limit (KB/s, 0 = unlimited)")
-                            .color(p.text_muted),
+                            .color(p.text_secondary),
                     );
                     ui.add(
                         egui::DragValue::new(&mut form.speed_limit_kbps)
@@ -909,21 +911,26 @@ pub fn draw_refresh_url(
 ) -> RefreshUrlAction {
     let mut action = RefreshUrlAction::None;
     widgets::card(ui, p, theme::RADIUS_COMPLETED_CARD, p.bg_surface, |ui| {
-        ui.label(
-            egui::RichText::new(format!(
-                "Refresh Address: {} ({} downloaded preserved)",
-                form.file_name,
-                format_bytes(form.downloaded_bytes)
-            ))
-            .size(12.5)
-            .strong()
-            .color(p.text_primary),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "Refresh Address: {} ({} downloaded preserved)",
+                    form.file_name,
+                    format_bytes(form.downloaded_bytes)
+                ))
+                .size(12.5)
+                .strong()
+                .color(p.text_primary),
+            )
+            .wrap(),
         );
         ui.add_space(6.0);
         ui.label(egui::RichText::new("New Direct URL").size(11.5).color(p.text_secondary));
         widgets::text_field(ui, p, "https://...", &mut form.new_url);
+        ui.add_space(4.0);
         ui.label(egui::RichText::new("New Referer (optional)").size(11.5).color(p.text_secondary));
         widgets::text_field(ui, p, "https://...", &mut form.new_referer);
+        ui.add_space(4.0);
         ui.label(egui::RichText::new("New Cookies (optional)").size(11.5).color(p.text_secondary));
         widgets::text_field(ui, p, "key=value; ...", &mut form.new_cookies);
         ui.add_space(8.0);
@@ -1009,10 +1016,13 @@ pub fn draw_batch_url(
     let mut action = BatchUrlAction::None;
     let preview = parse_txt_urls(&form.raw_input, MAX_BATCH_URLS);
     widgets::card(ui, p, theme::RADIUS_COMPLETED_CARD, p.bg_surface, |ui| {
-        ui.label(
-            egui::RichText::new("Paste URLs (1 per line) or patterns like https://example.com/part-[01-10].zip")
-                .size(11.5)
-                .color(p.text_secondary),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("Paste URLs (1 per line) or patterns like https://example.com/part-[01-10].zip")
+                    .size(11.5)
+                    .color(p.text_secondary),
+            )
+            .wrap(),
         );
         ui.add(
             egui::TextEdit::multiline(&mut form.raw_input)
@@ -1097,31 +1107,57 @@ pub fn draw_properties(
 ) -> PropertiesAction {
     let mut action = PropertiesAction::None;
     widgets::card(ui, p, theme::RADIUS_COMPLETED_CARD, p.bg_surface, |ui| {
-        ui.label(
-            egui::RichText::new(&form.file_name)
-                .size(13.5)
-                .strong()
-                .color(p.text_primary),
-        );
-        ui.label(egui::RichText::new(&form.url).size(10.5).color(p.text_muted));
-        ui.label(egui::RichText::new(&form.save_path).size(10.5).color(p.text_secondary));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(&form.file_name)
+                    .size(13.5)
+                    .strong()
+                    .color(p.text_primary),
+            )
+            .truncate(),
+        )
+        .on_hover_text(&form.file_name);
+        ui.add(
+            egui::Label::new(egui::RichText::new(&form.url).size(10.5).color(p.text_muted))
+                .truncate(),
+        )
+        .on_hover_text(&form.url);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(&form.save_path)
+                    .size(10.5)
+                    .color(p.text_secondary),
+            )
+            .truncate(),
+        )
+        .on_hover_text(&form.save_path);
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Expected Hash").size(11.5).color(p.text_secondary));
         widgets::text_field(ui, p, "sha256:...", &mut form.expected_hash);
         if !form.sha256_hash.is_empty() {
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("Actual SHA-256: {}", form.sha256_hash))
-                        .size(11.0)
-                        .monospace()
-                        .color(p.text_secondary),
-                );
-                if ui.small_button("Copy").clicked() {
-                    ui.ctx().copy_text(form.sha256_hash.clone());
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(form.sha256_hash.clone());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("Actual SHA-256: {}", form.sha256_hash))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(p.text_secondary),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&form.sha256_hash);
+                    });
+                });
             });
         }
-        ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("Priority").size(11.5).color(p.text_secondary));
             ui.add(egui::DragValue::new(&mut form.priority).range(-10..=10));
             ui.add_space(10.0);
@@ -1168,16 +1204,20 @@ pub fn draw_delete_confirm(
 ) -> DeleteChoice {
     let mut choice = DeleteChoice::None;
     widgets::card(ui, p, theme::RADIUS_COMPLETED_CARD, p.bg_surface, |ui| {
-        ui.label(
-            egui::RichText::new(format!(
-                "Remove {} selected item(s)? ({})",
-                state.item_ids.len(),
-                state.summary_name
-            ))
-            .size(13.0)
-            .strong()
-            .color(p.text_primary),
-        );
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "Remove {} selected item(s)? ({})",
+                    state.item_ids.len(),
+                    state.summary_name
+                ))
+                .size(13.0)
+                .strong()
+                .color(p.text_primary),
+            )
+            .wrap(),
+        )
+        .on_hover_text(&state.summary_name);
         ui.add_space(6.0);
         ui.checkbox(
             &mut state.delete_files,
@@ -1248,12 +1288,17 @@ pub fn draw_multi_file_picker(
 ) -> MultiFilePickerAction {
     let mut action = MultiFilePickerAction::None;
     widgets::card(ui, p, theme::RADIUS_COMPLETED_CARD, p.bg_surface, |ui| {
-        ui.label(
-            egui::RichText::new(format!("{} — {} ({} files)", form.provider, form.title, form.files.len()))
-                .size(13.0)
-                .strong()
-                .color(p.text_primary),
-        );
+        let header_title = format!("{} — {} ({} files)", form.provider, form.title, form.files.len());
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(&header_title)
+                    .size(13.0)
+                    .strong()
+                    .color(p.text_primary),
+            )
+            .truncate(),
+        )
+        .on_hover_text(&header_title);
         ui.horizontal(|ui| {
             if ui.small_button("Select All").clicked() {
                 for (_, sel) in &mut form.files {
@@ -1266,7 +1311,7 @@ pub fn draw_multi_file_picker(
                 }
             }
         });
-        egui::ScrollArea::vertical()
+        egui::ScrollArea::both()
             .max_height(220.0)
             .show(ui, |ui| {
                 for (f, sel) in &mut form.files {
@@ -1321,14 +1366,17 @@ pub fn draw_post_queue_countdown(
     let mut action = CountdownAction::None;
     let rem = state.countdown.remaining_secs();
     widgets::card(ui, p, theme::RADIUS_COMPLETED_CARD, p.bg_surface, |ui| {
-        ui.label(
-            egui::RichText::new(format!(
-                "All downloads complete. System will '{}' in {} seconds...",
-                state.countdown.action, rem
-            ))
-            .size(13.5)
-            .strong()
-            .color(p.accent_warn),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "All downloads complete. System will '{}' in {} seconds...",
+                    state.countdown.action, rem
+                ))
+                .size(13.5)
+                .strong()
+                .color(p.accent_warn),
+            )
+            .wrap(),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
