@@ -366,7 +366,7 @@ async fn request_full(
         let payload = body.unwrap_or("");
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n",
-            payload.as_bytes().len()
+            payload.len()
         );
         for (k, v) in extra_headers {
             req.push_str(&format!("{k}: {v}\r\n"));
@@ -577,7 +577,17 @@ async fn serve(stream: &mut TcpStream, state: &ServerState) -> std::io::Result<(
     if method == "POST" && path_only.starts_with("/api/downloads") {
         let raw: serde_json::Value = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
-            Err(_) => return Ok(()),
+            Err(_) => {
+                return write_response(
+                    stream,
+                    400,
+                    "application/json; charset=utf-8",
+                    "{\"ok\":false,\"error\":\"Invalid JSON\"}",
+                    cors_origin,
+                    state.port,
+                )
+                .await;
+            }
         };
         if raw.is_null() {
             return write_response(
@@ -592,7 +602,17 @@ async fn serve(stream: &mut TcpStream, state: &ServerState) -> std::io::Result<(
         }
         let payload: CapturePayload = match serde_json::from_value(raw) {
             Ok(p) => p,
-            Err(_) => return Ok(()),
+            Err(_) => {
+                return write_response(
+                    stream,
+                    400,
+                    "application/json; charset=utf-8",
+                    "{\"ok\":false,\"error\":\"Invalid capture payload\"}",
+                    cors_origin,
+                    state.port,
+                )
+                .await;
+            }
         };
         if payload.url.trim().is_empty() {
             return write_response(
@@ -673,21 +693,25 @@ async fn serve(stream: &mut TcpStream, state: &ServerState) -> std::io::Result<(
         };
 
         let mut requests = Vec::new();
+        let mut pattern_errors = Vec::new();
         for raw_u in payload.urls {
-            if let Ok(expanded) = batch::expand_pattern(&raw_u, batch::MAX_BATCH_URLS) {
-                for url in expanded {
-                    if requests.len() >= batch::MAX_BATCH_URLS {
-                        break;
+            match batch::expand_pattern(&raw_u, batch::MAX_BATCH_URLS) {
+                Ok(expanded) => {
+                    for url in expanded {
+                        if requests.len() >= batch::MAX_BATCH_URLS {
+                            break;
+                        }
+                        requests.push(CaptureRequest {
+                            url,
+                            referer: payload.referer.clone(),
+                            cookies: payload.cookies.clone(),
+                            user_agent: payload.user_agent.clone(),
+                            priority: payload.priority.unwrap_or(0),
+                            ..Default::default()
+                        });
                     }
-                    requests.push(CaptureRequest {
-                        url,
-                        referer: payload.referer.clone(),
-                        cookies: payload.cookies.clone(),
-                        user_agent: payload.user_agent.clone(),
-                        priority: payload.priority.unwrap_or(0),
-                        ..Default::default()
-                    });
                 }
+                Err(err) => pattern_errors.push(err),
             }
         }
         for item in payload.items {
@@ -713,7 +737,9 @@ async fn serve(stream: &mut TcpStream, state: &ServerState) -> std::io::Result<(
         }
 
         let start_now = payload.start_now.unwrap_or(true);
-        let (ids, errors) = state.manager.enqueue_batch(requests, None, None, start_now);
+        let (ids, mut errors) = state.manager.enqueue_batch(requests, None, None, start_now);
+        pattern_errors.append(&mut errors);
+        let errors = pattern_errors;
         let resp = serde_json::json!({
             "ok": true,
             "queued": ids.len(),
@@ -783,7 +809,17 @@ async fn serve(stream: &mut TcpStream, state: &ServerState) -> std::io::Result<(
     if method == "POST" && path_only.starts_with("/api/action") {
         let raw: serde_json::Value = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
-            Err(_) => return Ok(()),
+            Err(_) => {
+                return write_response(
+                    stream,
+                    400,
+                    "application/json; charset=utf-8",
+                    "{\"ok\":false}",
+                    cors_origin,
+                    state.port,
+                )
+                .await;
+            }
         };
         if raw.is_null() {
             return write_response(
@@ -798,7 +834,17 @@ async fn serve(stream: &mut TcpStream, state: &ServerState) -> std::io::Result<(
         }
         let act: ActionPayload = match serde_json::from_value(raw) {
             Ok(a) => a,
-            Err(_) => return Ok(()),
+            Err(_) => {
+                return write_response(
+                    stream,
+                    400,
+                    "application/json; charset=utf-8",
+                    "{\"ok\":false}",
+                    cors_origin,
+                    state.port,
+                )
+                .await;
+            }
         };
         if act.id.is_empty() || act.action.is_empty() {
             return write_response(
@@ -929,7 +975,7 @@ async fn write_response(
         .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
     let head = format!(
         "HTTP/1.1 {code} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Content-Type, X-Hyperfetch-Token\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\n\r\n",
-        body.as_bytes().len()
+        body.len()
     );
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body.as_bytes()).await?;

@@ -408,7 +408,7 @@ impl ShareResolver for GitHubReleasesResolver {
             let resp = ctx
                 .client
                 .get(&endpoint)
-                .header("User-Agent", "Hyperfetch/1.4.0")
+                .header("User-Agent", concat!("Hyperfetch/", env!("CARGO_PKG_VERSION")))
                 .header("Accept", "application/vnd.github+json")
                 .send()
                 .await

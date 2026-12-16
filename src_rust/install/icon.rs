@@ -36,7 +36,7 @@ fn dib_frame(size: u32) -> Vec<u8> {
     debug_assert_eq!(w, h, "ikon harus persegi");
     let (w, h) = (w as usize, h as usize);
 
-    let and_stride = ((w + 31) / 32) * 4;
+    let and_stride = w.div_ceil(32) * 4;
     let xor_size = w * h * 4;
     let and_size = and_stride * h;
 

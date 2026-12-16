@@ -281,7 +281,7 @@ pub fn draw_icon(painter: &Painter, rect: Rect, name: &str, color: Color32) {
             let box_r = Rect::from_min_max(pt(0.23, 0.23), pt(0.77, 0.77));
             painter.rect_filled(box_r, s * 0.10, color);
         }
-        "trash" | "Remove" => {
+        "trash" | "delete" | "Remove" => {
             painter.line_segment([pt(0.18, 0.28), pt(0.82, 0.28)], stroke);
             painter.line_segment([pt(0.38, 0.18), pt(0.62, 0.18)], stroke);
             painter.rect_stroke(

@@ -137,7 +137,10 @@ pub fn card(
         .stroke(egui::Stroke::new(1.0, p.border_subtle))
         .corner_radius(radius)
         .inner_margin(egui::Margin::same(12))
-        .show(ui, add);
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width().max(0.0));
+            add(ui);
+        });
 }
 
 /// Kotak teks satu baris dengan hint. Paritas `CreateRoundedTextBox`
@@ -506,8 +509,13 @@ pub fn segment_strip_animated(
                             + ((seg.end_byte + 1).min(total) as f32 / total_f) * inner.width())
                         .clamp(x0, inner.max.x);
                         let sw = (x1 - x0).max(0.0);
-                        let done_ratio = (seg.downloaded_bytes() as f32 / seg_len).clamp(0.0, 1.0);
-                        let seg_done = seg.is_complete();
+                        let seg_done =
+                            seg.is_complete() || seg.status.eq_ignore_ascii_case(status::COMPLETED);
+                        let done_ratio = if seg_done {
+                            1.0
+                        } else {
+                            (seg.downloaded_bytes() as f32 / seg_len).clamp(0.0, 1.0)
+                        };
 
                         if sw > 0.0 && done_ratio > 0.0 {
                             let fw = (sw * done_ratio).max(2.0).min(sw);

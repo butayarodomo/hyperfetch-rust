@@ -903,6 +903,12 @@ fn draw_completed_body(
     draw_action_buttons(ui, state, item, None, labels)
 }
 
+#[derive(Clone, Copy)]
+struct ActionBtnMode {
+    part_expanded: bool,
+    is_completed: bool,
+}
+
 /// Baris tombol aksi pil dengan ikon vektor; aksi buka diteruskan ke `UiState::open_action`.
 fn render_action_button(
     ui: &mut egui::Ui,
@@ -910,13 +916,12 @@ fn render_action_button(
     state: &mut UiState,
     item: &DownloadItem,
     label: &str,
-    part_expanded: bool,
-    is_completed: bool,
+    mode: ActionBtnMode,
     out: &mut TaskWindowAction,
 ) {
     match label {
         "Part Info" => {
-            let icon = if part_expanded {
+            let icon = if mode.part_expanded {
                 "chevron_up"
             } else {
                 "chevron_down"
@@ -938,7 +943,7 @@ fn render_action_button(
         }
         "Open file" => {
             let enabled = open_file_enabled(item);
-            let kind = if is_completed {
+            let kind = if mode.is_completed {
                 widgets::ButtonKind::Primary
             } else {
                 widgets::ButtonKind::Ghost
@@ -1054,6 +1059,10 @@ fn draw_action_buttons(
     let mut out = TaskWindowAction::None;
     let is_completed = popup.is_none();
     let part_expanded = popup.map(|s| s.part_info_expanded).unwrap_or(false);
+    let mode = ActionBtnMode {
+        part_expanded,
+        is_completed,
+    };
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1062,13 +1071,13 @@ fn draw_action_buttons(
             let left_labels: Vec<&&str> = labels.iter().filter(|l| **l != "Details >>").collect();
             let right_labels: Vec<&&str> = labels.iter().filter(|l| **l == "Details >>").collect();
             for label in left_labels {
-                render_action_button(ui, p, state, item, label, part_expanded, true, &mut out);
+                render_action_button(ui, p, state, item, label, mode, &mut out);
             }
             if !right_labels.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for label in right_labels.into_iter().rev() {
-                        render_action_button(ui, p, state, item, label, part_expanded, true, &mut out);
+                        render_action_button(ui, p, state, item, label, mode, &mut out);
                     }
                 });
             }
@@ -1077,13 +1086,13 @@ fn draw_action_buttons(
             let left_labels: Vec<&&str> = labels.iter().filter(|l| **l == "Part Info").collect();
             let right_labels: Vec<&&str> = labels.iter().filter(|l| **l != "Part Info").collect();
             for label in left_labels {
-                render_action_button(ui, p, state, item, label, part_expanded, false, &mut out);
+                render_action_button(ui, p, state, item, label, mode, &mut out);
             }
             if !right_labels.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for label in right_labels.into_iter().rev() {
-                        render_action_button(ui, p, state, item, label, part_expanded, false, &mut out);
+                        render_action_button(ui, p, state, item, label, mode, &mut out);
                     }
                 });
             }

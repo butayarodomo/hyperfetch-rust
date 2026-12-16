@@ -446,7 +446,7 @@ mod linux_tray {
     }
 
     fn rgba_to_argb_icon(rgba: &[u8]) -> io::Result<ksni::Icon> {
-        if rgba.is_empty() || rgba.len() % 4 != 0 {
+        if rgba.is_empty() || !rgba.len().is_multiple_of(4) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("tray: buffer ikon RGBA tidak valid ({} byte)", rgba.len()),
@@ -461,7 +461,7 @@ mod linux_tray {
             ));
         }
         let mut data = rgba.to_vec();
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0 {
             px.rotate_right(1);
         }
         Ok(ksni::Icon {
@@ -685,14 +685,13 @@ mod win32 {
     /// Sisi ikon dari panjang buffer RGBA. Buffer non-kuadrat/tidak habis dibagi 4 ditolak
     /// supaya tidak membaca keluar batas saat `CreateDIBSection`.
     fn icon_side(bytes: usize) -> io::Result<u32> {
-        if bytes == 0 || bytes % 4 != 0 {
+        if bytes == 0 || !bytes.is_multiple_of(4) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("tray: buffer ikon RGBA tidak valid ({bytes} byte)"),
             ));
         }
         let pixels = bytes / 4;
-        let pixels = (side as usize) * (side as usize);
         let side = (pixels as f64).sqrt().round() as u32;
         if (side as usize) * (side as usize) != pixels {
             return Err(io::Error::new(

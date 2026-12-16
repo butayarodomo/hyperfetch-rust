@@ -1323,3 +1323,486 @@ async fn suite7_zero_leak_regression_20_cycles() {
     }
     let _hash_check = hex::encode(Sha256::digest(b"ok"));
 }
+
+// ============================================================================
+// 8. v1.4.1 Regressions: Formatting NaN/Inf, Sanitize Bounds, & Path Collisions
+// ============================================================================
+#[test]
+fn group8_v141_format_sanitize_and_path_uniqueness_regressions() {
+    use hyperfetch::format::{
+        ensure_unique_download_path, format_eta, format_speed, sanitize_file_name,
+    };
+
+    // NaN / Infinity safety in speed & ETA formatters
+    assert_eq!(format_speed(f64::NAN), "-");
+    assert_eq!(format_speed(f64::INFINITY), "-");
+    assert_eq!(format_speed(f64::NEG_INFINITY), "-");
+    assert_eq!(format_eta(1024, f64::NAN), "--");
+    assert_eq!(format_eta(1024, f64::INFINITY), "--");
+    assert_eq!(format_eta(1024, f64::NEG_INFINITY), "--");
+    assert!(!format_eta(i64::MAX, 1.5).contains("NaN"));
+
+    // Filename traversal, DEL control char, and >255-byte UTF-8 clamping
+    assert_eq!(sanitize_file_name("."), "download.bin");
+    assert_eq!(sanitize_file_name(".."), "download.bin");
+    assert_eq!(sanitize_file_name(" .. "), "download.bin");
+    assert_eq!(sanitize_file_name("clean\x7fname.zip"), "clean_name.zip");
+
+    let huge_utf8 = format!("{}.iso", "あ".repeat(120));
+    let clamped = sanitize_file_name(&huge_utf8);
+    assert!(
+        clamped.len() <= 200,
+        "sanitized filename byte length must fit filesystem limits with suffixes: {} bytes",
+        clamped.len()
+    );
+    assert!(
+        clamped.ends_with(".iso"),
+        "extension must be preserved on long UTF-8 names: {clamped}"
+    );
+
+    // Unique download path checks .hfpart, .hyperfetch.json, and reserved queue paths
+    let dir = scratch("v141_unique_paths");
+    std::fs::write(dir.join("movie.mkv.hfpart"), b"partial").unwrap();
+    let cand = dir.join("movie.mkv");
+    let p1 = ensure_unique_download_path(&cand, None, &[]);
+    assert_eq!(p1, dir.join("movie (1).mkv"));
+
+    let reserved = vec![dir.join("movie (1).mkv")];
+    let p2 = ensure_unique_download_path(&cand, None, &reserved);
+    assert_eq!(p2, dir.join("movie (2).mkv"));
+
+    // DownloadManager reserves paths across queued/paused items with identical names
+    let cfg = AppConfig {
+        base_download_dir: dir.to_string_lossy().into_owned(),
+        ..AppConfig::default()
+    };
+    let mgr = DownloadManager::new(cfg, dir.clone());
+    let id1 = mgr
+        .enqueue_configured(
+            CaptureRequest {
+                url: "http://127.0.0.1:9/dup.bin".into(),
+                file_name: Some("dup.bin".into()),
+                ..Default::default()
+            },
+            Some(dir.clone()),
+            Some(2),
+            false,
+        )
+        .unwrap();
+    let id2 = mgr
+        .enqueue_configured(
+            CaptureRequest {
+                url: "http://127.0.0.1:9/dup.bin".into(),
+                file_name: Some("dup.bin".into()),
+                ..Default::default()
+            },
+            Some(dir.clone()),
+            Some(2),
+            false,
+        )
+        .unwrap();
+    let items = mgr.items();
+    let s1 = &items.iter().find(|i| i.id == id1).unwrap().save_path;
+    let s2 = &items.iter().find(|i| i.id == id2).unwrap().save_path;
+    assert_ne!(
+        s1, s2,
+        "concurrently queued downloads with identical names must not share save_path/.hfpart"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// 9. v1.4.1 Regressions: Probe 206/*/416, Orphan Meta, Atomic Config, Scheduler
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group9_v141_probe_storage_scheduler_and_orphan_meta_regressions() {
+    use hyperfetch::engine::http::build_client;
+    use hyperfetch::engine::probe::{probe, try_parse_content_range};
+    use hyperfetch::limiter::GlobalSpeedLimiter;
+    use hyperfetch::storage::StorageManager;
+
+    // RFC 9110 §14.4 unsatisfied range `bytes */54321`
+    assert_eq!(
+        try_parse_content_range("bytes */54321"),
+        (None, None, Some(54321))
+    );
+    assert_eq!(
+        try_parse_content_range("bytes 0-0/*"),
+        (Some(0), Some(0), None)
+    );
+
+    // Server returning 206 with `Content-Range: bytes 0-0/*` + `Content-Length: 1` on Range,
+    // and 200 with `Content-Length: 4096` on plain GET must NOT poison total_bytes = 1!
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            if req.contains("range: bytes=0-0") {
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/*\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX",
+                    )
+                    .await;
+            } else {
+                let body = vec![b'A'; 4096];
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            }
+        }
+    });
+    let client = build_client();
+    let pr = probe(
+        &client,
+        &format!("http://127.0.0.1:{port}/unknown-star.bin"),
+        &HashMap::new(),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pr.total_bytes,
+        Some(4096),
+        "206 bytes 0-0/* must not poison total_bytes with Content-Length: 1"
+    );
+
+    // Probe Content-Disposition rename cleans up orphaned `download.bin.hyperfetch.json`
+    let disp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let disp_port = disp_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        for _ in 0..6 {
+            let Ok((mut s, _)) = disp_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let payload = b"REAL-RELEASE-BINARY-PAYLOAD";
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=\"real-pkg.bin\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = s.write_all(hdr.as_bytes()).await;
+            let _ = s.write_all(payload).await;
+        }
+    });
+    let dir = scratch("v141_orphan_meta");
+    let cfg = AppConfig {
+        base_download_dir: dir.to_string_lossy().into_owned(),
+        ..AppConfig::default()
+    };
+    let mgr = DownloadManager::new(cfg, dir.clone());
+    // Trailing slash yields placeholder filename `download.bin` initially
+    let id = mgr
+        .add_url(&format!("http://127.0.0.1:{disp_port}/download/"), None)
+        .unwrap();
+    assert!(mgr.wait_idle(Duration::from_secs(10)).await);
+    let done = mgr.items().into_iter().find(|i| i.id == id).unwrap();
+    assert_eq!(done.status, status::COMPLETED);
+    assert_eq!(done.file_name, "real-pkg.bin");
+    let orphan_meta = dir.join("General").join("download.bin.hyperfetch.json");
+    assert!(
+        !orphan_meta.exists(),
+        "placeholder download.bin.hyperfetch.json must be cleaned up after probe rename"
+    );
+
+    // Atomic config persistence + concurrent writers leave zero .tmp files
+    let storage_dir = dir.join("atomic_storage");
+    let sm = Arc::new(StorageManager::with_base(&storage_dir));
+    let mut handles = Vec::new();
+    for t in 0..8 {
+        let sm_c = sm.clone();
+        handles.push(std::thread::spawn(move || {
+            let cfg = AppConfig {
+                speed_limit_kbps: t * 128,
+                bridge_auth_token: format!("tok_{t}"),
+                ..AppConfig::default()
+            };
+            sm_c.save_config(&cfg);
+            sm_c.save_downloads(&[]);
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let loaded_cfg = sm.load_config();
+    assert!(loaded_cfg.bridge_auth_token.starts_with("tok_"));
+    let stray_tmps: Vec<_> = std::fs::read_dir(&storage_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        stray_tmps.is_empty(),
+        "atomic writer must not leave .tmp files: {stray_tmps:?}"
+    );
+
+    // `action("limit:...")` and `action("theme:...")` persist to config.json,
+    // and disabling `schedule_enabled` via `update_config` resets GlobalSpeedLimiter
+    assert!(mgr.action("", "limit:1536"));
+    assert!(mgr.action("", "theme:Light"));
+    let persisted = StorageManager::with_base(&dir).load_config();
+    assert_eq!(persisted.speed_limit_kbps, 1536);
+    assert_eq!(persisted.theme_mode, "Light");
+
+    mgr.update_config(AppConfig {
+        base_download_dir: dir.to_string_lossy().into_owned(),
+        speed_limit_kbps: 512,
+        schedule_enabled: true,
+        schedule_start_hour: 0,
+        schedule_end_hour: 0, // 24h active window
+        schedule_speed_limit_kbps: 4096,
+        ..AppConfig::default()
+    });
+    assert_eq!(GlobalSpeedLimiter::limit_kbps(), 4096);
+    mgr.update_config(AppConfig {
+        base_download_dir: dir.to_string_lossy().into_owned(),
+        speed_limit_kbps: 512,
+        schedule_enabled: false,
+        schedule_start_hour: 0,
+        schedule_end_hour: 0,
+        schedule_speed_limit_kbps: 4096,
+        ..AppConfig::default()
+    });
+    assert_eq!(
+        GlobalSpeedLimiter::limit_kbps(),
+        512,
+        "disabling schedule_enabled must restore base speed_limit_kbps"
+    );
+    GlobalSpeedLimiter::set_limit_kbps(0);
+
+    mgr.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// 10. v1.4.1 Regressions: IPv6 Batch, Clipboard Wildcard, HLS Guards, Zip, CLI
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group10_v141_protocol_security_batch_clipboard_hls_and_cli_regressions() {
+    use hyperfetch::bridge::dashboard::dashboard_html;
+    use hyperfetch::clipboard::extract_clipboard_download_url;
+    use hyperfetch::engine::http::build_client;
+    use hyperfetch::install::payload::extract_payload;
+
+    // IPv6 authority brackets must not be mistaken for batch range patterns
+    let ipv6_expanded =
+        expand_pattern("http://[::1]:8080/part-[01-03].bin", MAX_BATCH_URLS).unwrap();
+    assert_eq!(
+        ipv6_expanded,
+        vec![
+            "http://[::1]:8080/part-01.bin",
+            "http://[::1]:8080/part-02.bin",
+            "http://[::1]:8080/part-03.bin",
+        ]
+    );
+    assert_eq!(
+        expand_pattern("http://[::1]:8080/single.bin", MAX_BATCH_URLS).unwrap(),
+        vec!["http://[::1]:8080/single.bin"]
+    );
+    assert_eq!(
+        parse_txt_urls(
+            "HTTPS://EXAMPLE.COM/A.ZIP\n# comment\nHttp://example.com/b.zip",
+            MAX_BATCH_URLS
+        ),
+        vec!["HTTPS://EXAMPLE.COM/A.ZIP", "Http://example.com/b.zip"]
+    );
+    assert_eq!(
+        parse_ef2_entries(
+            "<\nHTTPS://EXAMPLE.COM/C.ISO\nreferer: https://example.com/\n>",
+            MAX_BATCH_URLS
+        )
+        .len(),
+        1
+    );
+
+    // Clipboard wildcard `R0*` -> `.r00`, uppercase HTTPS, and IPv6 loopback exclusion
+    assert_eq!(
+        extract_clipboard_download_url(
+            "HTTPS://cdn.example.com/split/archive.r00",
+            "ZIP RAR R0* R1*"
+        ),
+        Some("HTTPS://cdn.example.com/split/archive.r00".to_string())
+    );
+    assert_eq!(
+        extract_clipboard_download_url("http://[::1]:8080/local.zip", "ZIP"),
+        None,
+        "IPv6 loopback URLs must be ignored by clipboard monitor"
+    );
+
+    // Dashboard CSS has zero undefined `--bg-panel` token references
+    assert!(
+        !dashboard_html().contains("var(--bg-panel)"),
+        "dashboard CSS must not reference undefined --bg-panel variable"
+    );
+
+    // LocalApiServer returns 400 on malformed JSON and surfaces batch pattern errors
+    let dir = scratch("v141_api_hls_zip");
+    let api_port = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let cfg = AppConfig {
+        server_port: api_port as i32,
+        base_download_dir: dir.to_string_lossy().into_owned(),
+        ..AppConfig::default()
+    };
+    let mgr = Arc::new(DownloadManager::new(cfg.clone(), dir.clone()));
+    let api = LocalApiServer::new(api_port, mgr.clone(), cfg)
+        .try_start()
+        .await
+        .unwrap();
+    let tok = api.auth_token().to_string();
+
+    let (bad_code, bad_body) =
+        http_post_with_token(api_port, "/api/downloads", "{not-json", &tok).await;
+    assert_eq!(bad_code, 400, "malformed JSON must return 400: {bad_body}");
+
+    let (batch_code, batch_body) = http_post_with_token(
+        api_port,
+        "/api/batch",
+        r#"{"urls":["https://example.com/file-[01-05:0].zip"]}"#,
+        &tok,
+    )
+    .await;
+    assert_eq!(batch_code, 200);
+    let batch_val: serde_json::Value = serde_json::from_str(&batch_body).unwrap();
+    assert!(
+        !batch_val["errors"].as_array().unwrap().is_empty(),
+        "invalid batch pattern must report error in `errors`: {batch_body}"
+    );
+    api.shutdown().await;
+
+    // HLS guards: master playlist cycle & unsupported SAMPLE-AES must fail cleanly
+    let hls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hls_port = hls_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        for _ in 0..16 {
+            let Ok((mut s, _)) = hls_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 1024];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.contains("GET /loop.m3u8") {
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n/loop.m3u8\n"
+            } else {
+                "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"/k.bin\"\n#EXTINF:2.0,\n/seg.ts\n"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = build_client();
+    let cancel_tok = CancellationToken::new();
+    let mut noop_progress = |_: &DownloadItem| {};
+
+    let mut loop_item = DownloadItem::new(&format!("http://127.0.0.1:{hls_port}/loop.m3u8"));
+    loop_item.save_path = dir.join("loop.ts").to_string_lossy().into_owned();
+    let loop_out = download_hls_stream(
+        &client,
+        loop_item,
+        &dir.join("loop.ts"),
+        cancel_tok.clone(),
+        None,
+        None,
+        &mut noop_progress,
+    )
+    .await;
+    assert_eq!(loop_out.status, status::ERROR);
+    assert!(
+        loop_out
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("loop"),
+        "expected HLS loop error, got {:?}",
+        loop_out.error_message
+    );
+
+    let mut drm_item = DownloadItem::new(&format!("http://127.0.0.1:{hls_port}/drm.m3u8"));
+    drm_item.save_path = dir.join("drm.ts").to_string_lossy().into_owned();
+    let drm_out = download_hls_stream(
+        &client,
+        drm_item,
+        &dir.join("drm.ts"),
+        cancel_tok,
+        None,
+        None,
+        &mut noop_progress,
+    )
+    .await;
+    assert_eq!(drm_out.status, status::ERROR);
+    assert!(
+        drm_out
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("SAMPLE-AES"),
+        "expected unsupported SAMPLE-AES error, got {:?}",
+        drm_out.error_message
+    );
+
+    // Payload zip extraction rejects leading-slash and drive-letter paths
+    let build_malicious_zip = |entry_name: &str| -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            zw.start_file(entry_name, zip::write::FileOptions::default())
+                .unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    };
+    let out_extract = dir.join("extract_safe");
+    assert!(
+        extract_payload(&build_malicious_zip("/etc/passwd"), &out_extract).is_err(),
+        "leading-slash archive entry must be rejected"
+    );
+    assert!(
+        extract_payload(&build_malicious_zip("C:\\Windows\\evil.dll"), &out_extract).is_err(),
+        "drive-prefixed archive entry must be rejected"
+    );
+
+    // CLI `--version` across binaries & setup runner reports hyperfetch::VERSION (1.4.1)
+    assert_eq!(
+        hyperfetch::install::setup::run_cli(&["--version".to_string()], None),
+        0
+    );
+    let hf_ver = std::process::Command::new(env!("CARGO_BIN_EXE_hyperfetch"))
+        .arg("--version")
+        .output()
+        .expect("run hyperfetch --version");
+    assert!(hf_ver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&hf_ver.stdout).trim(),
+        format!("hyperfetch {}", hyperfetch::VERSION)
+    );
+
+    let host_ver = std::process::Command::new(env!("CARGO_BIN_EXE_hf_host"))
+        .arg("--version")
+        .output()
+        .expect("run hf_host --version");
+    assert!(host_ver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&host_ver.stdout).trim(),
+        format!("hf_host {}", hyperfetch::VERSION)
+    );
+
+    mgr.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

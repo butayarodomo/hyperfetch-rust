@@ -8,9 +8,14 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::models::{status, AppConfig, DownloadItem};
+
+/// Counter unik per proses untuk nama berkas `.tmp` atomik agar penulisan konkuren dari
+/// beberapa thread ke target yang sama tidak pernah berlomba pada satu berkas `.tmp`.
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Berapa kali `save_item_meta` mencoba menulis sebelum menyerah (paritas C# loop 3x).
 const META_ATTEMPTS: usize = 3;
@@ -132,14 +137,10 @@ impl StorageManager {
         def
     }
 
-    /// Tulis `config.json` (JSON compact `serde_json`). Error I/O ditelan.
+    /// Tulis `config.json` secara atomik (JSON compact `serde_json`). Error I/O ditelan.
     pub fn save_config(&self, config: &AppConfig) {
         if let Ok(json) = serde_json::to_string(config) {
-            let path = self.config_path();
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(path, json);
+            let _ = Self::write_atomically(&self.config_path(), json.as_bytes());
         }
     }
 
@@ -194,41 +195,49 @@ impl StorageManager {
             return;
         }
         let target = PathBuf::from(item.meta_file_path());
-        let tmp = PathBuf::from(format!("{}.tmp", target.display()));
         for attempt in 0..META_ATTEMPTS {
-            if Self::write_meta_once(item, &tmp, &target).is_ok() {
+            if Self::write_meta_once(item, &target).is_ok() {
                 return;
             }
-            let _ = std::fs::remove_file(&tmp);
             std::thread::sleep(Duration::from_millis(
                 META_BACKOFF_BASE_MS * (attempt as u64 + 1),
             ));
         }
     }
 
-    /// Satu percobaan tulis meta: serialize lalu tulis durable (tmp + flush + sync_all +
+    /// Satu percobaan tulis meta: serialize lalu tulis durable (tmp unik + flush + sync_all +
     /// rename) ke target. Mengembalikan `Err` pada kegagalan I/O/serialisasi apa pun.
-    fn write_meta_once(item: &DownloadItem, _tmp: &Path, target: &Path) -> std::io::Result<()> {
-        let json = serde_json::to_string(item)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    fn write_meta_once(item: &DownloadItem, target: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_string(item).map_err(std::io::Error::other)?;
         Self::write_atomically(target, json.as_bytes())
     }
 
-    /// Tulis `bytes` ke `target` lewat `<target>.tmp`: create -> write_all -> flush ->
-    /// `sync_all` -> rename (menimpa target tanpa menghapusnya lebih dulu, sehingga tidak
-    /// ada jendela di mana target tidak ada). `.tmp` dibersihkan bila rename gagal.
+    /// Tulis `bytes` ke `target` lewat berkas `.tmp` unik per panggilan: create -> write_all ->
+    /// flush -> `sync_all` -> rename (menimpa target tanpa menghapusnya lebih dulu, sehingga
+    /// tidak ada jendela di mana target tidak ada dan penulisan paralel tidak saling merusak).
+    /// Berkas `.tmp` selalu dibersihkan bila penulisan atau rename gagal.
     fn write_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
         if let Some(parent) = target.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let tmp = PathBuf::from(format!("{}.tmp", target.display()));
-        {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = PathBuf::from(format!(
+            "{}.{}.{}.tmp",
+            target.display(),
+            std::process::id(),
+            seq
+        ));
+        let write_res = (|| -> std::io::Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(bytes)?;
             f.flush()?;
-            f.sync_all()?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
         match std::fs::rename(&tmp, target) {
             Ok(()) => Ok(()),

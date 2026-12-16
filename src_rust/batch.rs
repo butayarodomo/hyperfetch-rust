@@ -5,9 +5,28 @@ use crate::app::manager::CaptureRequest;
 /// Hard cap on batch queue size to prevent accidental flooding.
 pub const MAX_BATCH_URLS: usize = 500;
 
+/// Find the byte index where the URL path/query/fragment starts so IPv6 host literals
+/// like `http://[::1]:8080/part-[01-03].bin` are not mistaken for `[range]` expressions.
+fn pattern_scan_offset(s: &str) -> usize {
+    if let Some(scheme_sep) = s.find("://") {
+        let after_scheme = scheme_sep + 3;
+        if let Some(rel_end) = s[after_scheme..].find(['/', '?', '#']) {
+            return after_scheme + rel_end;
+        }
+        return s.len();
+    }
+    0
+}
+
+fn has_http_scheme(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+}
+
 /// Expand a URL pattern containing `[01-10]` or `[a-z]`/`[A-Z]` range brackets
 /// (optional `:step`, e.g. `[00-10:2]`). Supports multiple brackets (Cartesian product)
-/// capped at `max_urls`.
+/// capped at `max_urls`, while preserving IPv6 authority brackets (`http://[::1]:8080/...`).
 pub fn expand_pattern(pattern: &str, max_urls: usize) -> Result<Vec<String>, String> {
     let trimmed = pattern.trim();
     if trimmed.is_empty() {
@@ -15,9 +34,11 @@ pub fn expand_pattern(pattern: &str, max_urls: usize) -> Result<Vec<String>, Str
     }
     let cap = max_urls.clamp(1, MAX_BATCH_URLS);
 
-    let Some(open) = trimmed.find('[') else {
+    let scan_from = pattern_scan_offset(trimmed);
+    let Some(rel_open) = trimmed[scan_from..].find('[') else {
         return Ok(vec![trimmed.to_string()]);
     };
+    let open = scan_from + rel_open;
     let Some(rel_close) = trimmed[open + 1..].find(']') else {
         return Ok(vec![trimmed.to_string()]);
     };
@@ -155,7 +176,7 @@ pub fn parse_txt_urls(content: &str, max_urls: usize) -> Vec<String> {
         }
         if let Ok(expanded) = expand_pattern(t, cap - out.len()) {
             for u in expanded {
-                if u.starts_with("http://") || u.starts_with("https://") {
+                if has_http_scheme(&u) {
                     out.push(u);
                     if out.len() >= cap {
                         return out;
@@ -199,7 +220,7 @@ pub fn parse_ef2_entries(content: &str, max_urls: usize) -> Vec<CaptureRequest> 
         let Some(req) = current.as_mut() else {
             continue;
         };
-        if req.url.is_empty() && (line.starts_with("http://") || line.starts_with("https://")) {
+        if req.url.is_empty() && has_http_scheme(line) {
             req.url = line.to_string();
         } else if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();

@@ -5,8 +5,8 @@
 //! - `TryParseContentRange` (baris 442-473)
 //! - `HasNonIdentityContentCoding` (baris 396-402)
 //!
-//! Probe mengirim satu permintaan `Range: bytes=0-0` (via `engine::http::build_client()`
-//! + `Accept-Encoding: identity`). Dukungan range hanya dipercaya bila jawabannya 206
+//! Probe mengirim satu permintaan `Range: bytes=0-0` (via `engine::http::build_client()` +
+//! `Accept-Encoding: identity`). Dukungan range hanya dipercaya bila jawabannya 206
 //! dengan `Content-Range` mulai di byte 0 dan total usable — header `Accept-Ranges: bytes`
 //! saja tidak cukup (CDN Proton menjawab 206 untuk `bytes=0-0` tetapi mengabaikan `Range`
 //! pada permintaan segmen sungguhan). Kegagalan probe (416/400/405/koneksi) BUKAN error:
@@ -24,7 +24,9 @@ use crate::engine::error::{
     is_retryable, parse_retry_after_seconds, wait_before_retry, EngineError, HttpStatusError,
 };
 use crate::engine::http::ACCEPT_ENCODING_IDENTITY;
-use crate::format::{extract_file_name_from_uri, file_name_from_content_disposition};
+use crate::format::{
+    extract_file_name_from_uri, file_name_from_content_disposition, sanitize_file_name,
+};
 use crate::integrity::{HashExpectation, ServerDigest};
 
 /// Range byte minimum untuk membuktikan dukungan range (paritas `CreateWebRequest(url, 0, 0)`).
@@ -151,6 +153,7 @@ impl Capture {
 
         let file_name = hstr("content-disposition")
             .and_then(|cd| file_name_from_content_disposition(&cd))
+            .map(|name| sanitize_file_name(&name))
             .or_else(|| Some(extract_file_name_from_uri(resp.url())));
 
         let digest_headers: Vec<(String, String)> = headers
@@ -187,20 +190,25 @@ impl Capture {
         }
     }
 
-    /// Ukuran total yang bisa dipakai dari satu respons: `Content-Range` (bila range
-    /// mulai di byte 0) atau `Content-Length`. Entity di-coding → `None`.
+    /// Ukuran total yang bisa dipakai dari satu respons: `Content-Range` (bila 206 dan range
+    /// mulai di byte 0) atau `Content-Length` (HANYA pada status 200 OK — pada 206 `Content-Length`
+    /// adalah panjang irisan 1-byte, dan pada 4xx/5xx adalah panjang halaman error).
+    /// Entity di-coding → `None`.
     fn usable_total(&self) -> Option<i64> {
         if self.content_coding.is_some() {
             return None;
         }
-        if self.range_start == Some(0) {
+        if self.status == 206 && self.range_start == Some(0) {
             if let Some(t) = self.range_total {
                 if t > 0 {
                     return Some(t);
                 }
             }
         }
-        self.content_length.filter(|c| *c > 0)
+        if self.status == 200 {
+            return self.content_length.filter(|c| *c > 0);
+        }
+        None
     }
 
     fn into_result(self, total_bytes: Option<i64>, supports_range: bool) -> ProbeResult {
@@ -272,13 +280,19 @@ pub async fn probe(
             return Ok(capture.into_result(total, true));
         }
 
-        // Range tidak terbukti. Bila ukuran belum diketahui (mis. 416 tanpa Content-Length),
-        // ambil total dari satu permintaan tanpa `Range` — masih satu koneksi juga.
+        // Range tidak terbukti. Bila ukuran belum diketahui (mis. 416 atau 206 `bytes 0-0/*`),
+        // ambil total + metadata dari satu permintaan tanpa `Range` — masih satu koneksi juga.
         if capture.usable_total().is_none() && capture.content_coding.is_none() {
             if let Ok((plain, plain_ms)) = send_plain(client, url, headers).await {
                 if plain.status().as_u16() == 200 {
                     let mut harvested = Capture::from_response(&plain, Some(plain_ms));
-                    let total = harvested.usable_total();
+                    let total = harvested.usable_total().or_else(|| {
+                        if harvested.content_coding.is_none() {
+                            capture.range_total.filter(|t| *t > 0)
+                        } else {
+                            None
+                        }
+                    });
                     // Status yang dilaporkan adalah status jawaban probe yang sebenarnya.
                     harvested.status = capture.status;
                     return Ok(harvested.into_result(total, false));
@@ -286,7 +300,13 @@ pub async fn probe(
             }
         }
 
-        let total = capture.usable_total();
+        let total = capture.usable_total().or_else(|| {
+            if capture.status == 416 && capture.content_coding.is_none() {
+                capture.range_total.filter(|t| *t > 0)
+            } else {
+                None
+            }
+        });
         return Ok(capture.into_result(total, false));
     }
 
@@ -340,7 +360,7 @@ async fn send_plain(
 }
 
 /// Bungkus jawaban non-2xx jadi `EngineError::Http`, termasuk `Retry-After` mentah.
-fn http_status_error(resp: &reqwest::Response) -> EngineError {
+pub(crate) fn http_status_error(resp: &reqwest::Response) -> EngineError {
     let status = resp.status().as_u16();
     let message = resp
         .status()
@@ -360,9 +380,10 @@ fn http_status_error(resp: &reqwest::Response) -> EngineError {
     })
 }
 
-/// Port `TryParseContentRange` C#: `(start, end, total)`, tiap bagian `None` bila tak
-/// terbaca. `end` boleh `None` (mis. `bytes 0-0/*`); `total` hanya diisi bila `> 0`.
-fn try_parse_content_range(raw: &str) -> (Option<i64>, Option<i64>, Option<i64>) {
+/// Port `TryParseContentRange` C# + RFC 9110 §14.4 unsatisfied-range (`bytes */12345`):
+/// `(start, end, total)`, tiap bagian `None` bila tak terbaca. `end` boleh `None`
+/// (mis. `bytes 0-0/*`); `total` hanya diisi bila `> 0`.
+pub fn try_parse_content_range(raw: &str) -> (Option<i64>, Option<i64>, Option<i64>) {
     let value = raw.trim();
     let value = match value.get(..5) {
         Some(prefix) if prefix.eq_ignore_ascii_case("bytes") => value[5..].trim(),
@@ -374,6 +395,11 @@ fn try_parse_content_range(raw: &str) -> (Option<i64>, Option<i64>, Option<i64>)
     };
     let range_part = value[..slash].trim();
     let total_part = value[slash + 1..].trim();
+    let total = total_part.parse::<i64>().ok().filter(|t| *t > 0);
+
+    if range_part == "*" {
+        return (None, None, total);
+    }
 
     let Some(dash) = range_part.find('-') else {
         return (None, None, None);
@@ -383,7 +409,6 @@ fn try_parse_content_range(raw: &str) -> (Option<i64>, Option<i64>, Option<i64>)
     };
 
     let end = range_part[dash + 1..].trim().parse::<i64>().ok();
-    let total = total_part.parse::<i64>().ok().filter(|t| *t > 0);
 
     (Some(start), end, total)
 }

@@ -159,7 +159,7 @@ pub fn unregister(root: RegistryRoot) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Hapus keempat key native host (Chrome/Edge/Brave/Chromium).
+/// Hapus kelima key native host (Chrome/Edge/Brave/Chromium + Firefox).
 /// Paritas loop `DeleteSubKeyTree(rp, false)` di `RunUninstall` C#.
 #[cfg(windows)]
 pub fn remove_native_host_keys(root: RegistryRoot) -> std::io::Result<()> {
@@ -170,6 +170,7 @@ pub fn remove_native_host_keys(root: RegistryRoot) -> std::io::Result<()> {
     for (_, base) in BROWSER_KEYS {
         let _ = hkcu.delete_subkey_all(root.key_for(base));
     }
+    let _ = hkcu.delete_subkey_all(root.key_for(crate::extension::FIREFOX_REG_KEY));
     Ok(())
 }
 

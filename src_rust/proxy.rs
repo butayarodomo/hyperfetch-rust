@@ -338,7 +338,12 @@ impl Socks5ProxyBridge {
 
         let task_cancel = cancel.clone();
         let task_tunnels = active_tunnels.clone();
-        let upstream = format!("{socks_host}:{socks_port}");
+        let trimmed_host = socks_host.trim();
+        let upstream = if trimmed_host.contains(':') && !trimmed_host.starts_with('[') {
+            format!("[{trimmed_host}]:{socks_port}")
+        } else {
+            format!("{trimmed_host}:{socks_port}")
+        };
         let auth = username.map(|u| (u, password.unwrap_or_default()));
 
         let task = tokio::spawn(async move {

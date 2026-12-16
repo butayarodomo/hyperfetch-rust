@@ -44,6 +44,19 @@ fn error_frame(message: &str) -> String {
 }
 
 fn main() {
+    for arg in std::env::args().skip(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("hf_host {}", hyperfetch::VERSION);
+            std::process::exit(0);
+        } else if arg == "--help" || arg == "-h" {
+            println!(
+                "hf_host {} - Hyperfetch Native Messaging Host\nUsage: hf_host [--version | --help]",
+                hyperfetch::VERSION
+            );
+            std::process::exit(0);
+        }
+    }
+
     let (base, token) = bridge_config();
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -80,9 +93,15 @@ fn main() {
                 }
             }
             Err(e) => {
-                // Frame rusak: balas satu frame error JSON lalu lanjut (jangan keluar).
+                // Frame rusak: balas satu frame error JSON. Bila framing stream tidak lagi sinkron
+                // (ukuran melebihi batas MAX_MESSAGE_BYTES atau EOF parsial), keluar bersih supaya
+                // sisa byte payload tidak salah dibaca sebagai header panjang 4-byte berikutnya.
+                let unrecoverable = matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                );
                 let reply = error_frame(&format!("Malformed native message: {e}"));
-                if write_message(&mut writer, reply.as_bytes()).is_err() {
+                if write_message(&mut writer, reply.as_bytes()).is_err() || unrecoverable {
                     break;
                 }
             }

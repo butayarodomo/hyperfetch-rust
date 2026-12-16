@@ -194,7 +194,19 @@ pub fn sample_dashboard_items() -> Vec<DownloadItem> {
     running.max_connections = 8;
     running.added_at = "2026-11-13 08:55:00".to_string();
     running.segments = (1..=4)
-        .map(|id| segment(id, (id as i64 - 1) * 64 * MB, id as i64 * 64 * MB, (id as i64 - 1) * 64 * MB, status::RECEIVING, 4.5 * MB as f64 / 4.0))
+        .map(|id| {
+            let start = (id as i64 - 1) * 256 * MB;
+            let current = start + 105 * MB;
+            let end = id as i64 * 256 * MB - 1;
+            segment(
+                id,
+                start,
+                current,
+                end,
+                status::RECEIVING,
+                4.5 * MB as f64 / 4.0,
+            )
+        })
         .collect();
 
     // 2) Selesai: total = terunduh = 13.463.552 byte, kategori `Compressed`.
@@ -282,10 +294,40 @@ pub fn render_ui_to_png(
     save_png(&rgba, w, h, out_path)
 }
 
+/// Render beberapa pass `Context::run_pass` penuh (mis. `HyperFetchApp::update` dengan modal
+/// `egui::Window` terpusat) ke berkas PNG sambil mempertahankan atlas tekstur antar-frame.
+pub fn render_pass_to_png(
+    ctx: &Context,
+    w: u32,
+    h: u32,
+    passes: usize,
+    out_path: &Path,
+    mut draw: impl FnMut(&Context),
+) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("gagal membuat direktori {}: {e}", parent.display()))?;
+    }
+    ctx.set_pixels_per_point(1.0);
+    theme::install_fallback_fonts(ctx);
+    theme::apply_egui_visuals(ctx);
+    let mut textures = TextureStore::new();
+    let total_passes = passes.max(1);
+    let mut last_rgba = Vec::new();
+    for _ in 0..total_passes {
+        let output = ctx.run_pass(raw_input(w, h), &mut draw);
+        last_rgba = rasterize(ctx, output, w, h, &mut textures)?;
+    }
+    save_png(&last_rgba, w, h, out_path)
+}
+
 /// Direktori kosong (tanpa `downloads.json`) supaya queue dashboard kosong — paritas
 /// `new MainForm(null)` di `Program.cs:125`.
 fn empty_queue_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("hyperfetch_capture_preview_empty_queue");
+    let dir = std::env::temp_dir().join(format!(
+        "hyperfetch_capture_preview_empty_queue_{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).map_err(|e| format!("gagal membuat {}: {e}", dir.display()))?;
     Ok(dir)
 }
@@ -318,8 +360,10 @@ fn render_dashboard(
     // Setel visual egui SEBELUM pass dimulai: perubahan style yang dilakukan di dalam
     // pass baru berlaku pada pass berikutnya (paritas begin_pass egui).
     theme::apply_egui_visuals(ctx);
-    let mut cfg = AppConfig::default();
-    cfg.speed_limit_kbps = speed_limit_kbps as i32;
+    let cfg = AppConfig {
+        speed_limit_kbps: speed_limit_kbps as i32,
+        ..AppConfig::default()
+    };
 
     let base = empty_queue_dir()?;
     let manager = Arc::new(DownloadManager::new(cfg.clone(), base));
@@ -511,7 +555,7 @@ fn rasterize(
 
     // Un-premultiply -> RGBA8 straight.
     let mut out = vec![0u8; fw * fh * 4];
-    for (i, px) in fb.chunks_exact(4).enumerate() {
+    for (i, px) in fb.as_chunks::<4>().0.iter().enumerate() {
         let a = px[3];
         let o = i * 4;
         if a == 0 {
@@ -551,7 +595,7 @@ fn draw_mesh(
         return;
     }
 
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let v0 = &mesh.vertices[tri[0] as usize];
         let v1 = &mesh.vertices[tri[1] as usize];
         let v2 = &mesh.vertices[tri[2] as usize];
@@ -630,7 +674,9 @@ fn save_png(rgba: &[u8], w: u32, h: u32, path: &Path) -> Result<(), String> {
 
 fn save_jpeg(rgba: &[u8], w: u32, h: u32, path: &Path) -> Result<(), String> {
     let rgb: Vec<u8> = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
     let img = image::RgbImage::from_raw(w, h, rgb)

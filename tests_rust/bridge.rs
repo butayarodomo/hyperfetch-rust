@@ -197,9 +197,11 @@ impl HostProcess {
 
 /// Bangun manager + bridge pada `port` dengan base dir `dir`.
 async fn start_bridge(port: u16, dir: PathBuf) -> (std::sync::Arc<DownloadManager>, LocalApiServer) {
-    let mut cfg = AppConfig::default();
-    cfg.server_port = port as i32;
-    cfg.base_download_dir = dir.to_string_lossy().into_owned();
+    let cfg = AppConfig {
+        server_port: port as i32,
+        base_download_dir: dir.to_string_lossy().into_owned(),
+        ..AppConfig::default()
+    };
     let manager = std::sync::Arc::new(DownloadManager::new(cfg, dir));
     let server = LocalApiServer::new(port, manager.clone(), AppConfig::default());
     (manager, server)

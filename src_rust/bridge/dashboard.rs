@@ -453,7 +453,7 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
   .sha-copy:hover { color: var(--text-main); border-color: var(--accent-cyan); }
   .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.58); display: none; align-items: center; justify-content: center; z-index: 40; }
   .modal-backdrop.open { display: flex; }
-  .modal-card { width: min(560px, 92vw); background: var(--bg-panel); border: 1px solid var(--border-strong); border-radius: 14px; padding: 16px; box-shadow: 0 22px 54px rgba(0,0,0,0.5); display: flex; flex-direction: column; gap: 10px; }
+  .modal-card { width: min(560px, 92vw); background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: 14px; padding: 16px; box-shadow: 0 22px 54px rgba(0,0,0,0.5); display: flex; flex-direction: column; gap: 10px; }
   .modal-title { font-size: 14px; font-weight: 700; color: var(--text-main); display: flex; justify-content: space-between; align-items: center; }
   .modal-textarea { width: 100%; min-height: 140px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-canvas); color: var(--text-main); padding: 10px; font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px; resize: vertical; outline: none; }
   .modal-textarea:focus { border-color: var(--accent-cyan); }

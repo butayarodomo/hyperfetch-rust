@@ -94,11 +94,18 @@ pub fn extract_payload(zip_bytes: &[u8], dest: &Path) -> io::Result<usize> {
         let mut entry = archive.by_index(index)?;
         let raw = entry.name().to_string();
 
-        // Tolak traversal: komponen `..` di mana pun (disamakan untuk `\` dan `/`).
-        if raw.split(['/', '\\']).any(|part| part == "..") {
+        // Tolak traversal / path absolut / prefix drive Windows / NUL byte.
+        let unsafe_entry = raw.is_empty()
+            || raw.contains('\0')
+            || raw.starts_with('/')
+            || raw.starts_with('\\')
+            || raw
+                .split(['/', '\\'])
+                .any(|part| part == ".." || part.contains(':'));
+        if unsafe_entry {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("entri zip memakai '..' dan ditolak: {raw}"),
+                format!("entri zip tidak aman (traversal/absolut) dan ditolak: {raw}"),
             ));
         }
 

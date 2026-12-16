@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,6 @@ use crate::format::{
 use crate::gui::tray::{set_tooltip, tooltip_text_detailed, TrayCommand};
 use crate::gui::viewmodel::{self, parse_start_hidden, PopupState, RowEvent, UiState};
 use crate::gui::{dialogs, icon, icons, table, task_window, theme, widgets};
-use crate::limiter::GlobalSpeedLimiter;
 use crate::models::{status, AppConfig, DownloadItem};
 
 /// Ukuran window utama (px logis), paritas `MainForm` client area 1180x700.
@@ -367,8 +366,6 @@ pub struct HyperFetchApp {
     last_refresh: Instant,
     add_form: dialogs::AddUrlForm,
     options_form: dialogs::OptionsForm,
-    /// Preferensi `AskBeforeCapture` sementara pada dialog Settings.
-    options_ask_capture: bool,
     /// Item yang window progress-nya dibuka (double-click baris / capture / menu).
     open_windows: HashSet<String>,
     /// Penerima request konfirmasi capture berkapasitas terbatas (anti queue-flood).
@@ -462,7 +459,6 @@ impl HyperFetchApp {
         let port = config.server_port;
         let add_form = dialogs::AddUrlForm::from_config(&config);
         let options_form = dialogs::options_from_config(&config);
-        let options_ask_capture = config.ask_before_capture;
         let (cap_tx, capture_rx) = tokio_mpsc::channel(32);
         manager.set_capture_prompt_bounded(cap_tx, config.ask_before_capture);
         let (pq_tx, post_queue_rx) = tokio_mpsc::channel(8);
@@ -494,7 +490,6 @@ impl HyperFetchApp {
             last_refresh: Instant::now() - Self::REFRESH_INTERVAL,
             add_form,
             options_form,
-            options_ask_capture,
             open_windows: HashSet::new(),
             capture_rx,
             clipboard_rx: None,
@@ -603,6 +598,11 @@ impl HyperFetchApp {
         self.tray_rx.is_some()
     }
 
+    /// Snapshot konfigurasi clipboard aktif `(enabled, captured_extensions)` tanpa lock.
+    pub fn clipboard_settings(&self) -> (bool, &str) {
+        (self.config.clipboard_monitor, &self.config.captured_extensions)
+    }
+
     /// Terapkan event tray ke state murni lalu jalankan efek nyata (viewport command
     /// dikirim di `update`, manager/limiter langsung).
     pub fn handle_tray_event(&mut self, ev: TrayCommand) -> TrayEffect {
@@ -611,12 +611,17 @@ impl HyperFetchApp {
             self.manager.action("", "pauseall");
         }
         if let Some(cap) = effect.set_speed_limit {
-            GlobalSpeedLimiter::set_limit_kbps(cap as i32);
             self.config.speed_limit_kbps = cap as i32;
             self.options_form.speed_limit_kbps = dialogs::clamp_speed_limit_kbps(cap as i32);
+            self.manager.update_config(self.config.clone());
+            self.persist_config();
         }
         if effect.apply_theme {
             theme::set_mode(&self.shell.theme_mode);
+            self.config.theme_mode = self.shell.theme_mode.clone();
+            self.options_form.light_theme = self.shell.theme_mode.eq_ignore_ascii_case("light");
+            self.manager.update_config(self.config.clone());
+            self.persist_config();
         }
         if effect.restore_window {
             self.restore_pending = true;
@@ -625,10 +630,8 @@ impl HyperFetchApp {
     }
 
     fn persist_config(&self) {
-        crate::storage::StorageManager::with_base(
-            crate::storage::StorageManager::base_app_dir(),
-        )
-        .save_config(&self.config);
+        crate::storage::StorageManager::with_base(self.manager.base_dir())
+            .save_config(&self.config);
     }
 
     /// Ambil (dan reset) permintaan tampilkan + fokus window dashboard. Dipakai biner lewat
@@ -639,13 +642,7 @@ impl HyperFetchApp {
 
     /// Ambil semua perintah tray yang tertunda (non-blocking).
     fn drain_tray(&mut self) {
-        loop {
-            let command = match self.tray_rx.as_ref().map(Receiver::try_recv) {
-                Some(Ok(command)) => command,
-                Some(Err(TryRecvError::Empty)) | Some(Err(TryRecvError::Disconnected)) | None => {
-                    break
-                }
-            };
+        while let Some(Ok(command)) = self.tray_rx.as_ref().map(Receiver::try_recv) {
             self.handle_tray_event(command);
         }
     }
@@ -763,7 +760,13 @@ impl HyperFetchApp {
         self.total_speed_bps = items
             .iter()
             .filter(|it| is_running(it))
-            .map(|it| it.speed_bps)
+            .map(|it| {
+                if it.speed_bps.is_finite() && it.speed_bps > 0.0 {
+                    it.speed_bps
+                } else {
+                    0.0
+                }
+            })
             .sum();
 
         let (tb_state, tb_done, tb_total) = crate::taskbar::aggregate_taskbar_progress(&items);
@@ -903,6 +906,11 @@ impl HyperFetchApp {
         self.draw_toolbar(ui, p);
         self.draw_footer(ui, p);
         self.draw_table(ui, p);
+        if self.has_in_app_modal() {
+            let screen = ui.ctx().content_rect();
+            ui.painter()
+                .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(135));
+        }
         self.draw_dialogs(ui, p);
         if self.capture_items.is_none() {
             self.draw_task_windows(ui);
@@ -1066,7 +1074,7 @@ impl HyperFetchApp {
                                 };
                                 if ui.selectable_label(is_custom, custom_label).clicked() {
                                     if self.shell.speed_limit_kbps >= 1024
-                                        && self.shell.speed_limit_kbps % 1024 == 0
+                                        && self.shell.speed_limit_kbps.is_multiple_of(1024)
                                     {
                                         self.custom_speed_mbps = true;
                                         self.custom_speed_input =
@@ -1361,9 +1369,7 @@ impl HyperFetchApp {
                         .on_hover_text(format!("Click to open release: {}", info.release_url))
                         .clicked()
                         {
-                            crate::app::manager::open_in_file_manager(std::path::Path::new(
-                                &info.release_url,
-                            ));
+                            crate::app::manager::open_external_url(&info.release_url);
                         }
                     }
 
@@ -1417,7 +1423,6 @@ impl HyperFetchApp {
             }
             "Settings" => {
                 self.options_form = dialogs::options_from_config(&self.config);
-                self.options_ask_capture = self.config.ask_before_capture;
                 self.shell.options_dialog = true;
             }
             _ => {}
@@ -1586,6 +1591,19 @@ impl HyperFetchApp {
         }
     }
 
+    fn has_in_app_modal(&self) -> bool {
+        self.shell.add_url_dialog
+            || self.shell.options_dialog
+            || self.shell.custom_speed_dialog
+            || self.shell.extension_dialog
+            || self.batch_form.is_some()
+            || self.refresh_form.is_some()
+            || self.properties_form.is_some()
+            || self.delete_confirm.is_some()
+            || self.multi_file_picker.is_some()
+            || self.countdown_dialog.is_some()
+    }
+
     fn draw_dialogs(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
         if self.shell.add_url_dialog {
             let mut open = true;
@@ -1620,6 +1638,10 @@ impl HyperFetchApp {
                             && tokio::runtime::Handle::try_current().is_ok()
                         {
                             let url = req.url.clone();
+                            let fallback_req = req;
+                            let fallback_mgr = self.manager.clone();
+                            let fallback_prio = result.priority;
+                            let fallback_limit = result.speed_limit_kbps;
                             let tx = self.resolve_tx.clone();
                             let cfg = self.config.clone();
                             let app_dir = self.manager.base_dir().to_path_buf();
@@ -1638,8 +1660,20 @@ impl HyperFetchApp {
                                 if let Some(salt) = cfg.gofile_wt_salt.as_deref() {
                                     rctx.gofile_wt_salt = salt.to_string();
                                 }
-                                if let Ok(res) = reg.resolve(&url, &rctx).await {
-                                    let _ = tx.send((res, conns, start_now, save_dir)).await;
+                                match reg.resolve(&url, &rctx).await {
+                                    Ok(res) if !res.files.is_empty() => {
+                                        let _ = tx.send((res, conns, start_now, save_dir)).await;
+                                    }
+                                    _ => {
+                                        let _ = fallback_mgr.enqueue_with_options(
+                                            fallback_req,
+                                            save_dir,
+                                            Some(conns),
+                                            fallback_prio,
+                                            fallback_limit,
+                                            start_now,
+                                        );
+                                    }
                                 }
                             });
                         } else if let Ok(new_id) = self.manager.enqueue_with_options(
@@ -1675,20 +1709,13 @@ impl HyperFetchApp {
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     action = dialogs::draw_options(ui, p, &mut self.options_form);
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.options_ask_capture,
-                        "Confirm before starting browser download captures",
-                    );
                 });
             match action {
                 dialogs::OptionsAction::Save => {
-                    let mut cfg = dialogs::config_from_options(&self.config, &self.options_form);
-                    cfg.ask_before_capture = self.options_ask_capture;
+                    let cfg = dialogs::config_from_options(&self.config, &self.options_form);
                     self.config = cfg.clone();
                     self.manager.update_config(cfg);
                     self.shell.speed_limit_kbps = self.config.speed_limit_kbps.max(0) as u32;
-                    GlobalSpeedLimiter::set_limit_kbps(self.config.speed_limit_kbps);
                     self.persist_config();
                     theme::set_mode(&self.config.theme_mode);
                     self.shell.theme_mode = self.config.theme_mode.clone();
@@ -2235,7 +2262,7 @@ impl HyperFetchApp {
                     self.capture_positions.remove(&capture_id);
                     if form.auto_start_next_time {
                         self.config.ask_before_capture = false;
-                        self.options_ask_capture = false;
+                        self.options_form.ask_before_capture = false;
                         self.manager.set_ask_before_capture(false);
                         self.persist_config();
                     }
@@ -2607,6 +2634,7 @@ fn centered_modal_window(title: &str, width: f32) -> egui::Window<'_> {
     egui::Window::new(title)
         .collapsible(false)
         .resizable(false)
+        .fade_in(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .default_width(width)
         .min_width(width)
@@ -2778,9 +2806,11 @@ pub fn parse_x11_work_area(cardinals: &[u32]) -> Option<(f32, f32, f32, f32)> {
 }
 
 #[cfg(target_os = "linux")]
+type WorkAreaCache = Mutex<Option<(Instant, (f32, f32, f32, f32))>>;
+
+#[cfg(target_os = "linux")]
 fn linux_x11_work_area_px() -> Option<(f32, f32, f32, f32)> {
-    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, (f32, f32, f32, f32))>>> =
-        std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<WorkAreaCache> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some((at, rect)) = *guard {
@@ -3331,7 +3361,8 @@ mod tests {
     fn in_app_modals_stay_centered_on_window_and_resize() {
         let (mut app, dir) = make_test_app("modals_centered");
         let sha = "a".repeat(64);
-        let cases: Vec<(&str, Box<dyn Fn(&mut HyperFetchApp)>)> = vec![
+        type ModalOpenFn = Box<dyn Fn(&mut HyperFetchApp)>;
+        let cases: Vec<(&str, ModalOpenFn)> = vec![
             (
                 "Add URL Download",
                 Box::new(|a| a.shell.add_url_dialog = true),
@@ -3516,6 +3547,59 @@ mod tests {
             has_right_speed_shape,
             "footer_label kanan tidak boleh tergeser keluar layar oleh nama file panjang"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_and_delete_modals_render_version_and_trash_icon() {
+        let (mut app, dir) = make_test_app("modals_raster");
+        app = app.with_capture_items(crate::gui::capture::sample_dashboard_items(), Some(0));
+        theme::set_mode("Dark");
+
+        let out_root = std::env::var_os("HYPERFETCH_MODAL_CAPTURE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("modal_pngs"));
+
+        // 1) Settings modal showing `Hyperfetch v1.4.1` footer + 5 tabs
+        let settings_png = out_root.join("hyperfetch_v141_settings_modal.png");
+        app.shell.options_dialog = true;
+        let ctx_settings = egui::Context::default();
+        crate::gui::capture::render_pass_to_png(
+            &ctx_settings,
+            WINDOW_SIZE.0 as u32,
+            WINDOW_SIZE.1 as u32,
+            3,
+            &settings_png,
+            |ctx| app.update(ctx),
+        )
+        .expect("render settings modal PNG");
+        assert!(settings_png.is_file());
+        let (sw, sh) = crate::gui::capture::read_image_size(&settings_png).unwrap();
+        assert_eq!((sw, sh), (WINDOW_SIZE.0 as u32, WINDOW_SIZE.1 as u32));
+
+        // 2) Confirm Remove modal showing fixed trash-can icon on `Remove from List` button
+        app.shell.options_dialog = false;
+        app.header_emblem_tex = None;
+        app.delete_confirm = Some(dialogs::DeleteConfirmState {
+            item_ids: vec!["capture-dashboard-running".into()],
+            summary_name: "sample-linux-distro-2026.iso".into(),
+            delete_files: false,
+        });
+        let delete_png = out_root.join("hyperfetch_v141_delete_confirm_modal.png");
+        let ctx_delete = egui::Context::default();
+        crate::gui::capture::render_pass_to_png(
+            &ctx_delete,
+            WINDOW_SIZE.0 as u32,
+            WINDOW_SIZE.1 as u32,
+            3,
+            &delete_png,
+            |ctx| app.update(ctx),
+        )
+        .expect("render delete confirm modal PNG");
+        assert!(delete_png.is_file());
+        let (dw, dh) = crate::gui::capture::read_image_size(&delete_png).unwrap();
+        assert_eq!((dw, dh), (WINDOW_SIZE.0 as u32, WINDOW_SIZE.1 as u32));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

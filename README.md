@@ -1,6 +1,6 @@
 # Hyperfetch (Rust Edition)
 
-**Hyperfetch** (`v1.4.0`) is a multi-segment HTTP/HTTPS download accelerator and manager written in Rust (primary target: **Linux** `amd64` / `arm64`, X11 & Wayland). For the C# reference implementation, see [hyperfetch-csharp](https://github.com/butayarodomo/hyperfetch-csharp).
+**Hyperfetch** (`v1.4.1`) is a multi-segment HTTP/HTTPS download accelerator and manager written in Rust (primary target: **Linux** `amd64` / `arm64`, X11 & Wayland). For the C# reference implementation, see [hyperfetch-csharp](https://github.com/butayarodomo/hyperfetch-csharp).
 
 It preserves full JSON schema compatibility (`config.json`, `downloads.json`, and `*.hyperfetch.json`) while running natively via Tokio, `reqwest`, `rustls`, and `egui`/`eframe` (`wgpu`).
 
@@ -67,12 +67,12 @@ On Debian / Ubuntu (`amd64` / `arm64`, Wayland & X11):
 bash scripts/build-deb.sh
 ```
 
-This compiles `hyperfetch`, `hf_host`, and `hf_extinstaller` in release mode, generates Freedesktop hicolor PNG icons (`16`–`512px`), stages `/usr/bin/hyperfetch`, `/usr/lib/hyperfetch/hf_host`, `/usr/share/hyperfetch/extension/` (plus `HyperFetchExt.zip` and optional CRX packaging), `.desktop` entry, and system-wide Chromium/Chrome/Edge/Brave (`/etc/*/native-messaging-hosts/com.hyperfetch.host.json`) + Firefox (`/usr/lib/mozilla/native-messaging-hosts/com.hyperfetch.host.json`) Native Messaging Host manifests, and outputs `dist-linux/hyperfetch_1.4.0_<arch>.deb`.
+This compiles `hyperfetch`, `hf_host`, and `hf_extinstaller` in release mode, generates Freedesktop hicolor PNG icons (`16`–`512px`), stages `/usr/bin/hyperfetch`, `/usr/lib/hyperfetch/hf_host`, `/usr/share/hyperfetch/extension/` (plus `HyperFetchExt.zip` and optional CRX packaging), `.desktop` entry, and system-wide Chromium/Chrome/Edge/Brave (`/etc/*/native-messaging-hosts/com.hyperfetch.host.json`) + Firefox (`/usr/lib/mozilla/native-messaging-hosts/com.hyperfetch.host.json`) Native Messaging Host manifests, and outputs `dist-linux/hyperfetch_1.4.1_<arch>.deb`.
 
 Install the `.deb`:
 
 ```bash
-sudo dpkg -i dist-linux/hyperfetch_1.4.0_amd64.deb
+sudo dpkg -i dist-linux/hyperfetch_1.4.1_amd64.deb
 ```
 
 User configuration and download history on Linux are stored in `~/.config/hyperfetch/` (override with `HYPERFETCH_DATA_DIR`).
@@ -86,6 +86,7 @@ When `DISPLAY` is available (X11 or XWayland), Hyperfetch prefers the X11 backen
 ```bash
 hyperfetch [url | --url <url>] [--tray | --hidden | --minimized | --silent]
 hyperfetch --capture-preview <output-dir>
+hyperfetch --version
 ```
 
 ---

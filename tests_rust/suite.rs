@@ -2,7 +2,8 @@ mod servers;
 
 #[test]
 fn crate_exposes_version() {
-    assert_eq!(hyperfetch::VERSION, "1.4.0");
+    assert_eq!(hyperfetch::VERSION, "1.4.1");
+    assert_eq!(hyperfetch::models::AppConstants::VERSION, "1.4.1");
 }
 
 /// Stub pembatalan: `watch::Receiver<bool>` (tanpa `tokio-util`). Dipanggil dari modul
@@ -15,7 +16,7 @@ fn tokio_util_cancellation_stub() -> tokio::sync::watch::Receiver<bool> {
 /// test limiter harus diserialisasi walau suite dijalankan tanpa `--test-threads=1`.
 /// Tanpa ini, `unlimited_is_instant` (limit 0) berlomba dengan
 /// `throttles_192kb_at_256kb_per_second` dan membuatnya gagal.
-static LIMITER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LIMITER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Direktori scratch segar per-test di `std::env::temp_dir()/hf_rust_tests/<tag>`. Dipakai modul test
 /// engine (mis. `runner_single`) lewat `super::scratch`.
@@ -525,7 +526,7 @@ mod limiter {
 
     #[test]
     fn limit_kbps_round_trips() {
-        let _g = super::LIMITER_TEST_LOCK.lock().unwrap();
+        let _g = super::LIMITER_TEST_LOCK.blocking_lock();
         GlobalSpeedLimiter::set_limit_kbps(742);
         assert_eq!(GlobalSpeedLimiter::limit_kbps(), 742);
         GlobalSpeedLimiter::set_limit_kbps(-5);
@@ -535,7 +536,7 @@ mod limiter {
 
     #[tokio::test]
     async fn throttles_192kb_at_256kb_per_second() {
-        let _g = super::LIMITER_TEST_LOCK.lock().unwrap();
+        let _g = super::LIMITER_TEST_LOCK.lock().await;
         GlobalSpeedLimiter::set_limit_kbps(256);
         let cancel = super::tokio_util_cancellation_stub();
         let start = Instant::now();
@@ -550,7 +551,7 @@ mod limiter {
 
     #[tokio::test]
     async fn unlimited_is_instant() {
-        let _g = super::LIMITER_TEST_LOCK.lock().unwrap();
+        let _g = super::LIMITER_TEST_LOCK.lock().await;
         GlobalSpeedLimiter::set_limit_kbps(0);
         let cancel = super::tokio_util_cancellation_stub();
         let start = Instant::now();
@@ -561,7 +562,7 @@ mod limiter {
     // Limit dinaikkan saat transfer berjalan harus berlaku (tidak menunggu penuh).
     #[tokio::test]
     async fn raising_limit_mid_transfer_takes_effect() {
-        let _g = super::LIMITER_TEST_LOCK.lock().unwrap();
+        let _g = super::LIMITER_TEST_LOCK.lock().await;
         GlobalSpeedLimiter::set_limit_kbps(64);
         let cancel = super::tokio_util_cancellation_stub();
         let worker_cancel = cancel.clone();
@@ -2588,11 +2589,12 @@ mod manager {
     }
 
     fn manager_config(dir: &std::path::Path, speed_kbps: i32) -> AppConfig {
-        let mut cfg = AppConfig::default();
-        cfg.server_port = 10015; // suite memakai port bridge terpisah (field C#: ServerPort)
-        cfg.base_download_dir = dir.to_string_lossy().into_owned();
-        cfg.speed_limit_kbps = speed_kbps;
-        cfg
+        AppConfig {
+            server_port: 10015, // suite memakai port bridge terpisah (field C#: ServerPort)
+            base_download_dir: dir.to_string_lossy().into_owned(),
+            speed_limit_kbps: speed_kbps,
+            ..AppConfig::default()
+        }
     }
 
     /// Path ber-spasi harus menjadi SATU argumen yang dibungkus tanda kutip, untuk
@@ -2983,10 +2985,11 @@ mod bridge_routes {
     use hyperfetch::models::AppConfig;
 
     fn config_for(dir: &std::path::Path, port: u16) -> AppConfig {
-        let mut cfg = AppConfig::default();
-        cfg.server_port = port as i32;
-        cfg.base_download_dir = dir.to_string_lossy().into_owned();
-        cfg
+        AppConfig {
+            server_port: port as i32,
+            base_download_dir: dir.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        }
     }
 
     /// Nyalakan server bridge di `port` dengan satu `DownloadManager` kosong.
@@ -3505,10 +3508,11 @@ mod test16_excluded_and_redirect {
     use std::time::Duration;
 
     fn config_for(dir: &std::path::Path, port: u16) -> AppConfig {
-        let mut cfg = AppConfig::default();
-        cfg.server_port = port as i32;
-        cfg.base_download_dir = dir.to_string_lossy().into_owned();
-        cfg
+        AppConfig {
+            server_port: port as i32,
+            base_download_dir: dir.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        }
     }
 
     /// Nilai header (nama case-insensitive) dalam satu set header request.
@@ -3661,10 +3665,11 @@ mod native_host {
     use hyperfetch::models::{status, AppConfig};
 
     fn config_for(dir: &std::path::Path, port: u16) -> AppConfig {
-        let mut cfg = AppConfig::default();
-        cfg.server_port = port as i32;
-        cfg.base_download_dir = dir.to_string_lossy().into_owned();
-        cfg
+        AppConfig {
+            server_port: port as i32,
+            base_download_dir: dir.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        }
     }
 
     /// Framing bolak-balik untuk tiga panjang berbeda: header 4 byte LE harus persis
@@ -4311,7 +4316,7 @@ mod gui_vm {
     fn test7_dashboard_hidden_does_not_touch_popup_state() {
         let mut vm = UiState::new();
         let it = item("a", "a.bin", "https://x/a", "General", status::DOWNLOADING);
-        vm.refresh(&[it.clone()]);
+        vm.refresh(std::slice::from_ref(&it));
 
         assert!(vm.dashboard_visible(), "dashboard awalnya terlihat");
         assert!(vm.popup_for(&it).visible, "popup terlihat saat dibuat");
@@ -4352,7 +4357,7 @@ mod gui_vm {
     fn test8_downloading_popup_opens_in_progress_view() {
         let mut vm = UiState::new();
         let it = item("a", "a.bin", "https://x/a", "General", status::DOWNLOADING);
-        vm.refresh(&[it.clone()]);
+        vm.refresh(std::slice::from_ref(&it));
 
         let p = vm.popup_for(&it);
         assert!(!p.completed_view, "item Downloading -> completed_view == false");
@@ -4445,7 +4450,7 @@ mod gui_vm {
     fn test11_downloading_or_manual_details_popup_does_not_close() {
         let mut vm = UiState::new();
         let it = item("a", "a.bin", "https://x/a", "General", status::DOWNLOADING);
-        vm.refresh(&[it.clone()]);
+        vm.refresh(std::slice::from_ref(&it));
         vm.popup_for(&it);
 
         let path = vm.open_action(&it.id, OpenKind::Folder);
@@ -4678,7 +4683,7 @@ mod gui_table {
         d.downloaded_bytes = 420 * MB;
         d.speed_bps = 4.5 * MB as f64;
         d.max_connections = 8;
-        d.segments = (0..4).map(|i| SegmentState::new(i as i32, 0, 100)).collect();
+        d.segments = (0..4).map(|i| SegmentState::new(i, 0, 100)).collect();
         d.added_at = "2026-11-12 10:00:00".to_string();
         d
     }
@@ -5378,17 +5383,19 @@ mod gui_dialogs {
     /// identik, termasuk field yang tidak punya widget (ServerPort, AutoStartDownload).
     #[test]
     fn options_round_trip_preserves_all_fields() {
-        let mut cfg = AppConfig::default();
-        cfg.base_download_dir = "D:/dl/hf".to_string();
-        cfg.default_connections = 12;
-        cfg.speed_limit_kbps = 2048;
-        cfg.theme_mode = "Light".to_string();
-        cfg.captured_extensions = "ZIP EXE".to_string();
-        cfg.excluded_hosts = Some("a.com b.com".to_string());
-        cfg.show_progress_dialog_on_capture = false;
-        cfg.show_completion_popup = false;
-        cfg.server_port = 19060;
-        cfg.auto_start_download = false;
+        let cfg = AppConfig {
+            base_download_dir: "D:/dl/hf".to_string(),
+            default_connections: 12,
+            speed_limit_kbps: 2048,
+            theme_mode: "Light".to_string(),
+            captured_extensions: "ZIP EXE".to_string(),
+            excluded_hosts: Some("a.com b.com".to_string()),
+            show_progress_dialog_on_capture: false,
+            show_completion_popup: false,
+            server_port: 19060,
+            auto_start_download: false,
+            ..AppConfig::default()
+        };
 
         let form = options_from_config(&cfg);
         assert_eq!(form.download_dir, "D:/dl/hf");
@@ -5449,14 +5456,16 @@ mod gui_dialogs {
     /// `:316-341` checkbox/teks dibaca dari config. `ExcludedHosts ?? ""` (`:321`).
     #[test]
     fn options_from_config_reads_theme_and_flags() {
-        let mut cfg = AppConfig::default();
-        cfg.theme_mode = "Light".to_string();
-        cfg.show_progress_dialog_on_capture = false;
-        cfg.show_completion_popup = true;
-        cfg.captured_extensions = "PDF".to_string();
-        cfg.excluded_hosts = Some("x.com".to_string());
-        cfg.speed_limit_kbps = 512;
-        cfg.default_connections = 99;
+        let cfg = AppConfig {
+            theme_mode: "Light".to_string(),
+            show_progress_dialog_on_capture: false,
+            show_completion_popup: true,
+            captured_extensions: "PDF".to_string(),
+            excluded_hosts: Some("x.com".to_string()),
+            speed_limit_kbps: 512,
+            default_connections: 99,
+            ..AppConfig::default()
+        };
 
         let form = options_from_config(&cfg);
         assert!(form.light_theme, "ThemeMode = \"Light\" -> light_theme true");
@@ -5471,15 +5480,19 @@ mod gui_dialogs {
             !options_from_config(&AppConfig::default()).light_theme,
             "ThemeMode default Dark -> light_theme false"
         );
-        let mut white = AppConfig::default();
-        white.theme_mode = "White".to_string();
+        let white = AppConfig {
+            theme_mode: "White".to_string(),
+            ..AppConfig::default()
+        };
         assert!(
             options_from_config(&white).light_theme,
             "\"White\" juga mode terang (DarkTheme.SetTheme)"
         );
 
-        let mut no_exclusions = AppConfig::default();
-        no_exclusions.excluded_hosts = None;
+        let no_exclusions = AppConfig {
+            excluded_hosts: None,
+            ..AppConfig::default()
+        };
         assert_eq!(
             options_from_config(&no_exclusions).excluded_sites,
             "",
@@ -5983,7 +5996,7 @@ mod gui_icon {
                 "panjang RGBA8 harus size*size*4 untuk {size}px"
             );
             assert!(
-                buf.chunks_exact(4).any(|p| p[3] != 0),
+                buf.as_chunks::<4>().0.iter().any(|p| p[3] != 0),
                 "alpha tidak boleh semua nol untuk {size}px"
             );
 
@@ -6017,7 +6030,9 @@ mod gui_icon {
 
             // Warna tidak datar: minimal tiga warna berbeda pada piksel opaque.
             let distinct = buf
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|p| p[3] == 255)
                 .map(|p| [p[0], p[1], p[2]])
                 .collect::<std::collections::BTreeSet<_>>()
@@ -6106,7 +6121,9 @@ mod gui_icon {
         let size = 128u32;
         let (buf, _, _) = app_icon_rgba(size);
         let partial = buf
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[3] > 0 && p[3] < 255)
             .count();
         assert!(
@@ -6179,7 +6196,6 @@ mod gui_icon {
 
 /// Task 8 (C8): tray + menu. Bagian murni (label/urutan/id, tooltip, bulk action) diuji
 /// headless; bagian Win32 hanya wajib kompilasi (brief Task 8 catatan gate).
-
 mod gui_tray {
     use hyperfetch::format::format_speed;
     use hyperfetch::gui::tray::{
@@ -9314,7 +9330,7 @@ mod mdm_stability_regression_tests {
             } else {
                 (i as i64 + 1) * slice - 1
             };
-            let mut seg = SegmentState::new(i as i32 + 1, s, e);
+            let mut seg = SegmentState::new(i + 1, s, e);
             seg.status = status::PAUSED.into();
             item.segments.push(seg);
         }

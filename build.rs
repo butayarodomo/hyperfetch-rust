@@ -17,6 +17,7 @@
 //! Sumber payload, berurutan:
 //! 1. env `HYPERFETCH_PAYLOAD` (path berkas zip hasil `setup --pack-payload`), atau
 //! 2. `payload.zip` di root paket.
+//!
 //! Bila keduanya tidak ada, `EMBEDDED_PAYLOAD = None` dan jalur install keluar 2 dengan pesan
 //! jelas (bukan panic).
 

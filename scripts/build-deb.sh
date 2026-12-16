@@ -125,7 +125,7 @@ for cand in chromium chromium-browser google-chrome brave-browser; do
         break
     fi
 done
-if [ -n "$CRX_PACKER" ] && command -v openssl >/dev/null 2>&1; then
+if [ "${HYPERFETCH_SKIP_CRX:-0}" != "1" ] && [ -n "$CRX_PACKER" ] && command -v openssl >/dev/null 2>&1; then
     CRX_PEM="${HYPERFETCH_CRX_PEM:-$HOME/.config/hyperfetch/crx-signing.pem}"
     CRX_WORK="$(mktemp -d)"
     cp -r "$STAGING/usr/share/hyperfetch/extension" "$CRX_WORK/ext"

@@ -4,8 +4,8 @@ After=dbus.service
 
 [Service]
 Type=simple
-ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do if [ -S /tmp/.X11-unix/X0 ] && { [ -n "$XAUTHORITY" ] || [ -f "${XDG_RUNTIME_DIR}/lord-xauth.0" ] || [ -f "$HOME/.Xauthority" ]; }; then exit 0; fi; if [ -S "${XDG_RUNTIME_DIR}/wayland-0" ]; then exit 0; fi; sleep 1; done'
-ExecStart=/bin/sh -c '[ -n "$DISPLAY" ] || [ ! -S /tmp/.X11-unix/X0 ] || export DISPLAY=:0; if [ -z "$XAUTHORITY" ]; then if [ -f "${XDG_RUNTIME_DIR}/lord-xauth.0" ]; then export XAUTHORITY="${XDG_RUNTIME_DIR}/lord-xauth.0"; elif [ -f "$HOME/.Xauthority" ]; then export XAUTHORITY="$HOME/.Xauthority"; fi; fi; [ -n "$WAYLAND_DISPLAY" ] || [ ! -S "${XDG_RUNTIME_DIR}/wayland-0" ] || export WAYLAND_DISPLAY=wayland-0; exec /usr/bin/hyperfetch --tray'
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do for s in "$${XDG_RUNTIME_DIR}"/wayland-*; do [ -S "$s" ] && exit 0; done; for x in /tmp/.X11-unix/X*; do if [ -S "$x" ] && { [ -n "$XAUTHORITY" ] || [ -f "$${XDG_RUNTIME_DIR}/lord-xauth.0" ] || [ -f "$${XDG_RUNTIME_DIR}/gdm/Xauthority" ] || [ -f "$HOME/.Xauthority" ]; }; then exit 0; fi; done; sleep 1; done'
+ExecStart=/bin/sh -c 'if [ -z "$DISPLAY" ]; then for x in /tmp/.X11-unix/X*; do if [ -S "$x" ]; then export DISPLAY=":$${x#/tmp/.X11-unix/X}"; break; fi; done; fi; if [ -z "$XAUTHORITY" ]; then for a in "$${XDG_RUNTIME_DIR}/lord-xauth.0" "$${XDG_RUNTIME_DIR}/gdm/Xauthority" "$HOME/.Xauthority"; do if [ -f "$a" ]; then export XAUTHORITY="$a"; break; fi; done; fi; if [ -z "$WAYLAND_DISPLAY" ]; then for s in "$${XDG_RUNTIME_DIR}"/wayland-*; do if [ -S "$s" ]; then export WAYLAND_DISPLAY="$${s##*/}"; break; fi; done; fi; exec /usr/bin/hyperfetch --tray'
 Restart=on-failure
 RestartSec=3
 

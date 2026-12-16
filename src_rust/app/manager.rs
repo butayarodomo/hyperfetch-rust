@@ -106,17 +106,27 @@ impl DownloadManager {
     }
 
     pub fn update_config(&self, new_cfg: AppConfig) {
-        let old_limit = {
+        let (old_limit, old_sched_enabled, old_sched_limit) = {
             let mut g = self.inner.config.lock().unwrap();
-            let old = g.speed_limit_kbps;
+            let prev = (
+                g.speed_limit_kbps,
+                g.schedule_enabled,
+                g.schedule_speed_limit_kbps,
+            );
             *g = new_cfg.clone();
-            old
+            prev
         };
         self.inner
             .ask_before_capture
             .store(new_cfg.ask_before_capture, Ordering::Release);
-        if old_limit != new_cfg.speed_limit_kbps {
-            GlobalSpeedLimiter::set_limit_kbps(new_cfg.speed_limit_kbps);
+        let sched_changed = old_sched_enabled != new_cfg.schedule_enabled
+            || old_sched_limit != new_cfg.schedule_speed_limit_kbps
+            || new_cfg.schedule_enabled;
+        if old_limit != new_cfg.speed_limit_kbps || sched_changed {
+            let hour = chrono::Timelike::hour(&chrono::Local::now()) as u8;
+            let eff_limit = crate::scheduler::DownloadSchedule::from_config(&new_cfg)
+                .effective_speed_limit_kbps(new_cfg.speed_limit_kbps, hour);
+            GlobalSpeedLimiter::set_limit_kbps(eff_limit);
         }
         pump_queue(&self.inner, &self.storage, &self.base_dir);
         let _ = self.inner.events_tx.send(());
@@ -419,7 +429,12 @@ impl DownloadManager {
             if let Ok(kbps) = rest.trim().parse::<i32>() {
                 let clamped = kbps.clamp(0, 1_000_000);
                 GlobalSpeedLimiter::set_limit_kbps(clamped);
-                self.inner.config.lock().unwrap().speed_limit_kbps = clamped;
+                let cfg_snap = {
+                    let mut g = self.inner.config.lock().unwrap();
+                    g.speed_limit_kbps = clamped;
+                    g.clone()
+                };
+                self.storage.save_config(&cfg_snap);
                 let _ = self.inner.events_tx.send(());
                 return true;
             }
@@ -431,7 +446,12 @@ impl DownloadManager {
             } else {
                 "Dark"
             };
-            self.inner.config.lock().unwrap().theme_mode = clean.to_string();
+            let cfg_snap = {
+                let mut g = self.inner.config.lock().unwrap();
+                g.theme_mode = clean.to_string();
+                g.clone()
+            };
+            self.storage.save_config(&cfg_snap);
             let _ = self.inner.events_tx.send(());
             return true;
         }
@@ -702,7 +722,15 @@ impl DownloadManager {
         };
         let _ = std::fs::create_dir_all(&cat_folder);
         let candidate = cat_folder.join(&file_name);
-        let chosen = format::ensure_unique_path(&candidate, Some(Path::new("")));
+        let reserved: Vec<PathBuf> = {
+            let q = self.inner.queue.lock().unwrap();
+            q.iter()
+                .filter(|it| !it.save_path.is_empty())
+                .map(|it| PathBuf::from(&it.save_path))
+                .collect()
+        };
+        let chosen =
+            format::ensure_unique_download_path(&candidate, Some(Path::new("")), &reserved);
         if let Some(name) = chosen.file_name().and_then(|s| s.to_str()) {
             file_name = name.to_string();
         }
@@ -1245,6 +1273,38 @@ pub fn open_in_file_manager(target: &Path) {
     {
         let _ = Command::new("xdg-open")
             .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+/// Buka URL HTTP/HTTPS eksternal di peramban default hanya bila skemanya valid (`http`/`https`).
+pub fn open_external_url(raw_url: &str) {
+    use std::process::{Command, Stdio};
+    let trimmed = raw_url.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return;
+    }
+    let clean = parsed.as_str();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(clean)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(clean)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

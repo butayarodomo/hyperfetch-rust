@@ -120,19 +120,22 @@ fn parse_attr_list(raw: &str) -> HashMap<String, String> {
 }
 
 fn parse_hex_iv(raw: &str) -> Option<[u8; 16]> {
-    let cleaned = raw
-        .trim()
+    let trimmed = raw.trim();
+    let cleaned = trimmed
         .strip_prefix("0x")
-        .or_else(|| raw.trim().strip_prefix("0X"))
-        .unwrap_or(raw.trim());
-    let bytes = hex::decode(cleaned).ok()?;
-    if bytes.len() == 16 {
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&bytes);
-        Some(out)
-    } else {
-        None
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if cleaned.is_empty() || cleaned.len() > 32 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
+    // RFC 8216 §4.3.2.4: 128-bit hexadecimal-sequence may omit leading zeros (e.g. `0x1`).
+    let mut padded = [b'0'; 32];
+    padded[32 - cleaned.len()..].copy_from_slice(cleaned.as_bytes());
+    let padded_str = std::str::from_utf8(&padded).ok()?;
+    let bytes = hex::decode(padded_str).ok()?;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&bytes);
+    Some(out)
 }
 
 /// Parse an M3U8 playlist (master or media).
@@ -361,14 +364,14 @@ fn aes128_encrypt_block(rk: &[[u8; 16]; 11], input: &[u8; 16]) -> [u8; 16] {
     for i in 0..16 {
         state[i] ^= rk[0][i];
     }
-    for round in 1..10 {
+    for rk_round in rk.iter().take(10).skip(1) {
         for b in &mut state {
             *b = SBOX[*b as usize];
         }
         shift_rows(&mut state);
         mix_columns(&mut state);
         for i in 0..16 {
-            state[i] ^= rk[round][i];
+            state[i] ^= rk_round[i];
         }
     }
     for b in &mut state {
@@ -447,7 +450,7 @@ pub fn aes128_cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Ve
 
     let mut out = Vec::with_capacity(padded.len());
     let mut prev = *iv;
-    for chunk in padded.chunks_exact(16) {
+    for chunk in padded.as_chunks::<16>().0 {
         let mut block = [0u8; 16];
         for i in 0..16 {
             block[i] = chunk[i] ^ prev[i];
@@ -461,7 +464,7 @@ pub fn aes128_cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Ve
 
 /// Decrypt AES-128-CBC with PKCS#7 unpadding.
 pub fn aes128_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
         return Err(format!(
             "AES-128-CBC ciphertext length ({}) must be a non-zero multiple of 16",
             ciphertext.len()
@@ -470,14 +473,12 @@ pub fn aes128_cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], ciphertext: &[u8]) -> R
     let rk = aes128_key_expansion(key);
     let mut out = Vec::with_capacity(ciphertext.len());
     let mut prev = *iv;
-    for chunk in ciphertext.chunks_exact(16) {
-        let mut block = [0u8; 16];
-        block.copy_from_slice(chunk);
-        let dec = aes128_decrypt_block(&rk, &block);
+    for block in ciphertext.as_chunks::<16>().0 {
+        let dec = aes128_decrypt_block(&rk, block);
         for i in 0..16 {
             out.push(dec[i] ^ prev[i]);
         }
-        prev = block;
+        prev = *block;
     }
     let pad = *out.last().unwrap() as usize;
     if pad == 0 || pad > 16 || pad > out.len() {
@@ -530,8 +531,20 @@ pub async fn download_hls_stream(
     }
     on_progress(&item);
 
+    const MAX_HLS_PLAYLIST_HOPS: usize = 5;
     let mut playlist_url = item.url.clone();
+    let mut visited_playlists = std::collections::HashSet::new();
+    let mut playlist_hops = 0usize;
     let media_segments = loop {
+        if !visited_playlists.insert(playlist_url.clone()) || playlist_hops > MAX_HLS_PLAYLIST_HOPS
+        {
+            item.status = status::ERROR.into();
+            item.error_message =
+                Some("HLS master playlist redirect loop or exceeded maximum depth".to_string());
+            storage.save_item_meta(&item);
+            return item;
+        }
+        playlist_hops += 1;
         if cancel.is_cancelled() {
             item.status = status::PAUSED.into();
             storage.save_item_meta(&item);
@@ -682,11 +695,17 @@ pub async fn download_hls_stream(
         }
 
         let plain = match &seg.key {
-            Some(k) if k.method == "AES-128" => {
+            None => bytes,
+            Some(k) if k.method.eq_ignore_ascii_case("NONE") => bytes,
+            Some(k) if k.method.eq_ignore_ascii_case("AES-128") => {
                 let key_bytes = if let Some(cached) = key_cache.get(&k.uri) {
                     *cached
                 } else {
-                    let resp = match client.get(&k.uri).send().await {
+                    let mut key_req = client.get(&k.uri);
+                    for (hk, hv) in &item.headers {
+                        key_req = key_req.header(hk.as_str(), hv.as_str());
+                    }
+                    let resp = match key_req.send().await {
                         Ok(r) if r.status().is_success() => r,
                         _ => {
                             item.status = status::ERROR.into();
@@ -724,7 +743,15 @@ pub async fn download_hls_stream(
                     }
                 }
             }
-            _ => bytes,
+            Some(k) => {
+                item.status = status::ERROR.into();
+                item.error_message = Some(format!(
+                    "Unsupported HLS encryption method '{}'",
+                    k.method
+                ));
+                storage.save_item_meta(&item);
+                return item;
+            }
         };
 
         if let Err(e) = out_file.write_all(&plain) {
@@ -786,7 +813,7 @@ pub async fn download_with_yt_dlp(
     if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg("--proxy").arg(p);
     }
-    cmd.arg(url);
+    cmd.arg("--").arg(url);
 
     let mut child = cmd
         .stdout(std::process::Stdio::piped())

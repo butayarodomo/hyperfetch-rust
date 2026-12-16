@@ -197,6 +197,7 @@ pub struct OptionsForm {
     pub clipboard_monitor: bool,
     pub yt_dlp_fallback: bool,
     pub check_updates_on_startup: bool,
+    pub ask_before_capture: bool,
 }
 
 fn format_host_rules(rules: &[HostRule]) -> String {
@@ -302,6 +303,7 @@ pub fn options_from_config(cfg: &AppConfig) -> OptionsForm {
         clipboard_monitor: cfg.clipboard_monitor,
         yt_dlp_fallback: cfg.yt_dlp_fallback,
         check_updates_on_startup: cfg.check_updates_on_startup,
+        ask_before_capture: cfg.ask_before_capture,
     }
 }
 
@@ -334,6 +336,7 @@ pub fn config_from_options(cfg: &AppConfig, form: &OptionsForm) -> AppConfig {
     out.clipboard_monitor = form.clipboard_monitor;
     out.yt_dlp_fallback = form.yt_dlp_fallback;
     out.check_updates_on_startup = form.check_updates_on_startup;
+    out.ask_before_capture = form.ask_before_capture;
     out
 }
 
@@ -716,6 +719,10 @@ pub fn draw_options(
                     &mut form.check_updates_on_startup,
                     "Check for new GitHub releases on startup",
                 );
+                ui.checkbox(
+                    &mut form.ask_before_capture,
+                    "Confirm before starting browser download captures",
+                );
             }
             SettingsTab::NetworkProxy => {
                 ui.horizontal(|ui| {
@@ -881,6 +888,14 @@ pub fn draw_options(
             ) {
                 action = OptionsAction::Cancel;
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!("Hyperfetch v{}", env!("CARGO_PKG_VERSION")))
+                        .size(11.0)
+                        .monospace()
+                        .color(p.text_muted),
+                );
+            });
         });
     });
     action
@@ -1320,7 +1335,7 @@ pub fn draw_multi_file_picker(
                     } else {
                         "Unknown".to_string()
                     };
-                    ui.checkbox(sel, format!("{} ({})", f.name, size_lbl));
+                    ui.checkbox(sel, format!("{} ({})", f.display_name(), size_lbl));
                 }
             });
         ui.add_space(6.0);

@@ -48,6 +48,26 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = parse_args(&args);
 
+    if cli.show_version {
+        println!("hyperfetch {}", hyperfetch::VERSION);
+        std::process::exit(0);
+    }
+    if cli.show_help {
+        println!(
+            "Hyperfetch {} - High-performance segmented download accelerator\n\n\
+             Usage:\n  \
+               hyperfetch [OPTIONS] [URL]\n\n\
+             Options:\n  \
+               --url <URL>, /d <URL>      Enqueue a download URL\n  \
+               --tray, --hidden, --silent Start minimized in the system tray\n  \
+               --capture-preview <DIR>    Render headless UI previews to <DIR>\n  \
+               -V, --version              Print version and exit\n  \
+               -h, --help                 Print help and exit",
+            hyperfetch::VERSION
+        );
+        std::process::exit(0);
+    }
+
     // (2) Mode capture-preview: render 8 berkas preview offscreen, TANPA jendela.
     if let Some(dir) = cli.capture_preview.clone() {
         let ctx = egui::Context::default();
@@ -132,10 +152,10 @@ fn enable_per_monitor_v2_dpi() {
 /// lewat `ViewportCommand::Visible(false)` membuat jendela tetap terbuka dengan kanvas kosong.
 fn display_supports_window_hide(cc: &eframe::CreationContext<'_>) -> bool {
     use eframe::wgpu::rwh::{HasDisplayHandle, RawDisplayHandle};
-    match cc.display_handle().map(|h| h.as_raw()) {
-        Ok(RawDisplayHandle::Wayland(_)) => false,
-        _ => true,
-    }
+    !matches!(
+        cc.display_handle().map(|h| h.as_raw()),
+        Ok(RawDisplayHandle::Wayland(_))
+    )
 }
 
 /// State settle pasca-map untuk memusatkan jendela utama setelah WM/XWayland selesai
@@ -187,6 +207,10 @@ struct GuiRunner {
     network_watcher: Option<NetworkWatcher>,
     /// Monitor clipboard opsional.
     clipboard_monitor: Option<ClipboardMonitor>,
+    /// Snapshot terakhir `(clipboard_monitor, captured_extensions)` untuk sinkronisasi live.
+    last_clipboard_cfg: (bool, String),
+    /// Guard idempoten agar `shutdown_background()` hanya dieksekusi satu kali.
+    shutting_down: bool,
     /// Permintaan tampilkan dashboard dari instance kedua (lewat named event).
     wake_requested: Arc<AtomicBool>,
     /// Counter frame awal untuk memaksa `Visible(false)` ulang setelah `eframe`
@@ -264,7 +288,22 @@ impl GuiRunner {
         }
     }
 
+    fn sync_clipboard_monitor(&mut self) {
+        let (enabled, exts) = self.app.clipboard_settings();
+        if self.last_clipboard_cfg.0 != enabled || self.last_clipboard_cfg.1 != exts {
+            if let Some(clip) = self.clipboard_monitor.as_ref() {
+                clip.set_enabled(enabled);
+                clip.set_captured_extensions(exts.to_string());
+            }
+            self.last_clipboard_cfg = (enabled, exts.to_string());
+        }
+    }
+
     fn shutdown_background(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
         self.root_cancel.cancel();
         #[cfg(any(windows, unix))]
         if let Some(mut listener) = self.wake_listener.take() {
@@ -319,6 +358,7 @@ impl eframe::App for GuiRunner {
         let guard = self.runtime.enter();
         self.app.tick_background(ctx);
         drop(guard);
+        self.sync_clipboard_monitor();
 
         if self.app.take_restore_request() {
             self.hide_enforce_frames = 0;
@@ -366,6 +406,7 @@ impl eframe::App for GuiRunner {
             self.app.draw_popups_only(ui);
         }
         drop(guard);
+        self.sync_clipboard_monitor();
         if self.app.shell().exit_requested {
             let ctx = ui.ctx().clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -467,7 +508,7 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
     }
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Hyperfetch")
+            .with_title(format!("Hyperfetch v{}", env!("CARGO_PKG_VERSION")))
             .with_app_id("org.hyperfetch.app")
             .with_icon(Arc::new(egui::IconData {
                 rgba: app_icon_rgba,
@@ -526,6 +567,10 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
                     }
                 }
             }
+            let last_clipboard_cfg = (
+                cfg.clipboard_monitor,
+                cfg.captured_extensions.clone(),
+            );
             Ok(Box::new(GuiRunner {
                 app,
                 runtime,
@@ -535,6 +580,8 @@ fn run_gui(startup_url: Option<String>, hidden: bool) -> Result<(), String> {
                 scheduler: Some(scheduler),
                 network_watcher: Some(network_watcher),
                 clipboard_monitor: Some(clipboard_monitor),
+                last_clipboard_cfg,
+                shutting_down: false,
                 wake_requested,
                 hide_enforce_frames: if hidden && supports_window_hide { 3 } else { 0 },
                 supports_window_hide,
@@ -675,28 +722,43 @@ mod unix_singleton {
         }
     }
 
-    fn runtime_dir() -> PathBuf {
-        std::env::var_os("XDG_RUNTIME_DIR")
+    fn runtime_dir_and_prefix() -> (PathBuf, String) {
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
-            .unwrap_or_else(std::env::temp_dir)
+        {
+            (dir, format!("hyperfetch-{}", lock_tag()))
+        } else {
+            // Saat fallback ke `/tmp` bersama, sertakan UID agar akun OS lain tidak bisa
+            // mendahului/memblokir lockfile atau socket pengguna ini.
+            let uid = unsafe { libc::geteuid() };
+            (
+                std::env::temp_dir(),
+                format!("hyperfetch-{uid}-{}", lock_tag()),
+            )
+        }
     }
 
     fn lock_path() -> PathBuf {
-        runtime_dir().join(format!("hyperfetch-{}.lock", lock_tag()))
+        let (dir, prefix) = runtime_dir_and_prefix();
+        dir.join(format!("{prefix}.lock"))
     }
 
     fn sock_path() -> PathBuf {
-        runtime_dir().join(format!("hyperfetch-{}.sock", lock_tag()))
+        let (dir, prefix) = runtime_dir_and_prefix();
+        dir.join(format!("{prefix}.sock"))
     }
 
     pub(super) fn acquire_singleton() -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
         let path = lock_path();
         let Ok(file) = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
+            .mode(0o600)
             .open(&path)
         else {
             return true;

@@ -31,7 +31,7 @@ pub mod post_action {
 }
 
 /// Per-host override rule (wildcard `*.example.com` or exact host).
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct HostRule {
     #[serde(rename = "HostPattern")]
@@ -44,18 +44,6 @@ pub struct HostRule {
     pub auth_header: Option<String>,
     #[serde(rename = "ProxyUrl")]
     pub proxy_url: Option<String>,
-}
-
-impl Default for HostRule {
-    fn default() -> Self {
-        Self {
-            host_pattern: String::new(),
-            max_connections: 0,
-            speed_limit_kbps: 0,
-            auth_header: None,
-            proxy_url: None,
-        }
-    }
 }
 
 /// Potongan byte yang dikerjakan satu koneksi. Rentang `StartByte..=EndByte` inklusif;
@@ -516,7 +504,7 @@ pub struct AppConstants;
 
 impl AppConstants {
     pub const APP_NAME: &'static str = "HyperFetch";
-    pub const VERSION: &'static str = "1.4.0";
+    pub const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     pub const DEFAULT_PORT: i32 = 10014;
     pub const DEFAULT_CONNECTIONS: i32 = 8;
     pub const SPEED_PRESETS_KBPS: [i32; 6] = [0, 512, 1024, 2048, 5120, 10240];

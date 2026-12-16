@@ -30,6 +30,10 @@ pub struct CliArgs {
     pub start_hidden: bool,
     /// Direktori tujuan `--capture-preview` bila ada.
     pub capture_preview: Option<PathBuf>,
+    /// `true` bila `--version` atau `-V` diminta.
+    pub show_version: bool,
+    /// `true` bila `--help`, `-h`, atau `/?` diminta.
+    pub show_help: bool,
 }
 
 /// Urai `args` (**tanpa** nama exe). Lihat aturan di dokumentasi modul.
@@ -55,6 +59,10 @@ pub fn parse_args(args: &[String]) -> CliArgs {
                 i += 2;
                 continue;
             }
+        } else if raw == "--version" || raw == "-V" {
+            out.show_version = true;
+        } else if raw == "--help" || raw == "-h" || raw == "/?" {
+            out.show_help = true;
         } else if starts_with_url_scheme(raw) {
             if out.url.is_none() {
                 out.url = Some(raw.to_string());

@@ -168,7 +168,7 @@ impl HashExpectation {
         }
 
         let mut token = body.trim();
-        if let Some(i) = token.find(|c: char| c == ' ' || c == '\t' || c == '*') {
+        if let Some(i) = token.find([' ', '\t', '*']) {
             token = &token[..i];
         }
         let token = token.trim().trim_matches(':').trim_matches('"').trim();
@@ -206,7 +206,7 @@ impl HashExpectation {
 
         let mut text = text.trim();
         text = text.trim_matches(':').trim_matches('"');
-        if let Some(i) = text.find(|c: char| c == ' ' || c == '\t') {
+        if let Some(i) = text.find([' ', '\t']) {
             text = &text[..i];
         }
         if text.is_empty() {
@@ -254,7 +254,7 @@ fn decode_digest(token: &str, expected: Option<usize>) -> Option<Vec<u8>> {
     }
 
     let hex_candidate: Option<Vec<u8>> =
-        if token.len() % 2 == 0 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        if token.len().is_multiple_of(2) && token.chars().all(|c| c.is_ascii_hexdigit()) {
             hex::decode(token).ok()
         } else {
             None

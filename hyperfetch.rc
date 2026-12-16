@@ -13,3 +13,25 @@
 #define IDI_ICON1 1
 IDI_ICON1 ICON "Hyperfetch.ico"
 1 24 "hyperfetch.manifest"
+
+1 VERSIONINFO
+FILEVERSION 1,4,1,0
+PRODUCTVERSION 1,4,1,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Hyperfetch"
+      VALUE "FileDescription", "Hyperfetch Multi-Segment Download Accelerator"
+      VALUE "FileVersion", "1.4.1.0"
+      VALUE "InternalName", "HyperFetch"
+      VALUE "ProductName", "Hyperfetch"
+      VALUE "ProductVersion", "1.4.1"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

@@ -86,6 +86,7 @@ Pemakaian:
   setup --gen-linux-icons <dir>      Tulis set ikon PNG hicolor (16..512px) ke <dir>
   setup --capture-preview <berkas.jpeg>
                                      Render 1 berkas JPEG pratinjau (keluar 3 bila gagal)
+  setup --version                    Cetak versi Hyperfetch lalu keluar 0
 
 Exit code: 0 sukses, 2 kegagalan I/O fatal, 3 kegagalan --capture-preview.
 Tanpa argumen: bantuan ini, lalu keluar 0.
@@ -96,6 +97,8 @@ Tanpa argumen: bantuan ini, lalu keluar 0.
 pub enum Command {
     /// Tanpa argumen / argumen tak dikenal: cetak [`HELP`], keluar 0.
     Help,
+    /// `--version` / `-V`: cetak versi paket lalu keluar 0.
+    Version,
     /// `--silent` / `/S` (+ `--dir=<path>`, `--autostart`); paritas `SetupProgram.cs:577-596`.
     SilentInstall {
         /// Direktori instalasi tujuan.
@@ -141,6 +144,8 @@ pub fn parse_command(args: &[String]) -> Command {
         return Command::Help;
     };
     match first.as_str() {
+        "--version" | "-V" => Command::Version,
+        "--help" | "-h" | "/?" => Command::Help,
         "--uninstall" => Command::Uninstall {
             dir: dir_arg(args),
             silent: has_silent(args),
@@ -360,6 +365,10 @@ pub fn run_cli(args: &[String], payload: Option<&[u8]>) -> i32 {
     match parse_command(args) {
         Command::Help => {
             print!("{HELP}");
+            0
+        }
+        Command::Version => {
+            println!("hyperfetch-setup {VERSION}");
             0
         }
         Command::SilentInstall { dir, autostart } => {

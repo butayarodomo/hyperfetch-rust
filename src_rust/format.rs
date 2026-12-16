@@ -31,12 +31,13 @@ pub fn format_bytes(bytes: i64) -> String {
     }
 }
 
-/// `FormatUtils.FormatSpeed`: `<= 0.1` -> `"-"`, selain itu `FormatBytes((long)bps) + "/s"`.
+/// `FormatUtils.FormatSpeed`: non-finite atau `<= 0.1` -> `"-"`, selain itu `FormatBytes((long)bps) + "/s"`.
 pub fn format_speed(bps: f64) -> String {
-    if bps <= 0.1 {
+    if !bps.is_finite() || bps <= 0.1 {
         return "-".to_string();
     }
-    format!("{}/s", format_bytes(bps as i64))
+    let clamped = bps.min(i64::MAX as f64) as i64;
+    format!("{}/s", format_bytes(clamped))
 }
 
 /// `FormatUtils.FormatSpeedLimitShort`: `<=0` -> `"Unlimited"`; kelipatan 1024 bulat ->
@@ -63,16 +64,20 @@ pub fn format_speed_button_label(kbps: i32) -> String {
     }
 }
 
-/// `FormatUtils.FormatEta`: `remaining <= 0` -> `"0s"`, `speed <= 1.0` -> `"--"`,
+/// `FormatUtils.FormatEta`: `remaining <= 0` -> `"0s"`, non-finite atau `speed <= 1.0` -> `"--"`,
 /// lalu bentuk persis `"{s} sec"`, `"{m} min {s} sec"`, `"{h} hr {m} min"`.
 pub fn format_eta(remaining_bytes: i64, speed_bps: f64) -> String {
     if remaining_bytes <= 0 {
         return "0s".to_string();
     }
-    if speed_bps <= 1.0 {
+    if !speed_bps.is_finite() || speed_bps <= 1.0 {
         return "--".to_string();
     }
-    let sec = (remaining_bytes as f64 / speed_bps) as i64;
+    let raw_sec = remaining_bytes as f64 / speed_bps;
+    if !raw_sec.is_finite() {
+        return "--".to_string();
+    }
+    let sec = raw_sec.min(i64::MAX as f64) as i64;
     if sec < 60 {
         return format!("{} sec", sec);
     }
@@ -117,10 +122,7 @@ pub fn format_relative_added_time(stamp: &str) -> String {
 
 fn extension_of(file_name: &str) -> &str {
     // Setara `Path.GetExtension`: komponen terakhir path, lalu dari titik terakhir.
-    let last = file_name
-        .rsplit(|c| c == '/' || c == '\\')
-        .next()
-        .unwrap_or("");
+    let last = file_name.rsplit(['/', '\\']).next().unwrap_or("");
     match last.rfind('.') {
         Some(i) => &last[i..],
         None => "",
@@ -147,22 +149,63 @@ pub fn category_of(file_name: &str) -> &'static str {
     }
 }
 
-/// `FormatUtils.SanitizeFileName`: ganti karakter ilegal Windows
-/// (`<>:"/\|?*` + karakter kontrol `< 0x20`) dengan `_`, trim, fallback `"download.bin"`.
+/// Batas panjang byte UTF-8 maksimum nama berkas hasil sanitasi agar penambahan
+/// sufiks ` (999)`, `.hfpart`, atau `.hyperfetch.json.<pid>.<seq>.tmp` tidak pernah
+/// melampaui batas `NAME_MAX` (255 byte) sistem berkas Linux/Windows.
+pub const MAX_SANITIZED_FILENAME_BYTES: usize = 200;
+
+fn truncate_utf8_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn clamp_filename_bytes(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    if let Some(dot) = name.rfind('.') {
+        let ext = &name[dot..];
+        if dot > 0 && ext.len() <= 32 && ext.len() < max_bytes {
+            let stem_budget = max_bytes - ext.len();
+            let stem = truncate_utf8_boundary(&name[..dot], stem_budget).trim_end();
+            if !stem.is_empty() && stem != "." && stem != ".." {
+                return format!("{stem}{ext}");
+            }
+        }
+    }
+    let cut = truncate_utf8_boundary(name, max_bytes).trim_end();
+    if cut.is_empty() || cut == "." || cut == ".." {
+        "download.bin".to_string()
+    } else {
+        cut.to_string()
+    }
+}
+
+/// `FormatUtils.SanitizeFileName`: ganti karakter ilegal Windows/POSIX
+/// (`<>:"/\|?*` + seluruh karakter kontrol termasuk DEL `0x7F`) dengan `_`,
+/// trim, tolak traversal `"."`/`".."`, batasi panjang byte agar aman untuk `.hfpart`/meta,
+/// dan fallback `"download.bin"`.
 pub fn sanitize_file_name(name: &str) -> String {
     if name.trim().is_empty() {
         return "download.bin".to_string();
     }
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
-        let invalid = c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        let invalid =
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
         out.push(if invalid { '_' } else { c });
     }
     let trimmed = out.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "download.bin".to_string()
     } else {
-        trimmed.to_string()
+        clamp_filename_bytes(trimmed, MAX_SANITIZED_FILENAME_BYTES)
     }
 }
 
@@ -173,15 +216,40 @@ pub fn sanitize_file_name(name: &str) -> String {
 ///   2. kalau `path` tidak ada di disk -> `path`.
 ///   3. kalau ada -> `"{stem} ({i}){ext}"` pertama yang belum ada, `i` dari 1 sampai `i < 1000`.
 ///   4. semua terpakai -> `path` apa adanya.
+///
 /// (Catatan: brief menulis contoh `(2)`, `(3)`; kode C# memakai `i = 1` sehingga
 /// kandidat pertama adalah `(1)`. Port mengikuti C# — lihat task-3-report.md.)
 pub fn ensure_unique_path(path: &Path, current: Option<&Path>) -> PathBuf {
+    ensure_unique_path_with(path, current, |cand| cand.exists())
+}
+
+/// Varian [`ensure_unique_path`] untuk penjadwalan unduhan nyata: selain memeriksa berkas
+/// final `cand`, juga memeriksa berkas aktif/parsial `<cand>.hfpart`, meta `<cand>.hyperfetch.json`,
+/// serta daftar `reserved` (`save_path` item lain yang sedang ada di antrean) agar dua unduhan
+/// berbarengan dengan nama sama tidak pernah menimpa `.hfpart` yang sama.
+pub fn ensure_unique_download_path(
+    path: &Path,
+    current: Option<&Path>,
+    reserved: &[PathBuf],
+) -> PathBuf {
+    ensure_unique_path_with(path, current, |cand| {
+        cand.exists()
+            || PathBuf::from(format!("{}.hfpart", cand.display())).exists()
+            || PathBuf::from(format!("{}.hyperfetch.json", cand.display())).exists()
+            || reserved.iter().any(|r| paths_eq_ignore_case(cand, r))
+    })
+}
+
+fn ensure_unique_path_with<F>(path: &Path, current: Option<&Path>, mut is_taken: F) -> PathBuf
+where
+    F: FnMut(&Path) -> bool,
+{
     if let Some(cur) = current {
         if paths_eq_ignore_case(path, cur) {
             return path.to_path_buf();
         }
     }
-    if !path.exists() {
+    if !is_taken(path) {
         return path.to_path_buf();
     }
     let fname = path
@@ -200,7 +268,7 @@ pub fn ensure_unique_path(path: &Path, current: Option<&Path>) -> PathBuf {
             Some(d) => d.join(&cand_name),
             None => PathBuf::from(&cand_name),
         };
-        if !cand.exists() {
+        if !is_taken(&cand) {
             return cand;
         }
     }
@@ -219,7 +287,7 @@ fn paths_eq_ignore_case(a: &Path, b: &Path) -> bool {
 /// terakhir, lalu `sanitize_file_name`; gagal/kosong -> `"download.bin"`.
 pub fn extract_file_name_from_uri(uri: &Url) -> String {
     let path = percent_decode_utf8(uri.path());
-    let name = path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or("");
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
     if !name.trim().is_empty() && name != "/" {
         return sanitize_file_name(name);
     }
@@ -230,6 +298,7 @@ pub fn extract_file_name_from_uri(uri: &Url) -> String {
 ///   1. `filename*=UTF-8''<percent-encoded>` (marker tidak case-sensitive) -> decode `%XX` + UTF-8.
 ///   2. `filename="<quoted>"` -> nilai di-trim.
 ///   3. `filename=<bare>` -> di-trim `"`/spasi.
+///
 /// `"inline"` tanpa `filename` -> `None`. Charset non-UTF-8 pada `filename*` juga `None`
 /// (paritas regex C# yang hanya mengenali `UTF-8''`).
 pub fn file_name_from_content_disposition(cd: &str) -> Option<String> {

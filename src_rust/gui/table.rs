@@ -98,7 +98,7 @@ pub fn cell_texts(item: &DownloadItem) -> [String; 8] {
         String::new()
     } else if item.status == status::VERIFYING {
         "Checking...".to_string()
-    } else if item.speed_bps > 1.0 {
+    } else if item.speed_bps.is_finite() && item.speed_bps > 1.0 {
         format!("{} left", format_eta(rem, item.speed_bps))
     } else {
         String::new()
@@ -602,7 +602,7 @@ pub fn draw_table_interactive(
                             }
                         }
                         4 => {
-                            let speed_col = if item.speed_bps > 0.0 {
+                            let speed_col = if item.speed_bps.is_finite() && item.speed_bps > 0.0 {
                                 p.accent_cyan
                             } else {
                                 p.text_muted
@@ -685,7 +685,7 @@ fn truncate_to_width(
     let mut hi = indices.len();
     let mut best = painter.layout_no_wrap("…".to_string(), font.clone(), color);
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         let end = if mid == indices.len() {
             text.len()
         } else {

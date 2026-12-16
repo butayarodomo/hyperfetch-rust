@@ -159,7 +159,7 @@ pub fn safe_wgpu_configuration() -> WgpuConfiguration {
                 .iter()
                 .map(|adapter| {
                     let info = adapter.get_info();
-                    let supported = surface.map_or(true, |s| adapter.is_surface_supported(s));
+                    let supported = surface.is_none_or(|s| adapter.is_surface_supported(s));
                     (info.backend, info.device_type, supported)
                 })
                 .collect();

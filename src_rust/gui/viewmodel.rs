@@ -584,7 +584,11 @@ fn compare_items_by_column(a: &DownloadItem, b: &DownloadItem, col: SortColumn) 
         SortColumn::Parts => a.segments.len().cmp(&b.segments.len()),
         SortColumn::TimeLeft => {
             let eta = |it: &DownloadItem| -> f64 {
-                if it.status == status::DOWNLOADING && it.speed_bps > 1.0 && it.total_bytes > it.downloaded_bytes {
+                if it.status == status::DOWNLOADING
+                    && it.speed_bps.is_finite()
+                    && it.speed_bps > 1.0
+                    && it.total_bytes > it.downloaded_bytes
+                {
                     (it.total_bytes - it.downloaded_bytes) as f64 / it.speed_bps
                 } else {
                     f64::MAX

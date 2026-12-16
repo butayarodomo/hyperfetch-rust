@@ -85,7 +85,9 @@ impl SchedulerService {
                         let cfg = mgr.config_snapshot();
                         let sched = DownloadSchedule::from_config(&cfg);
                         if !sched.enabled {
-                            prev_within = None;
+                            if prev_within.take().is_some() {
+                                GlobalSpeedLimiter::set_limit_kbps(cfg.speed_limit_kbps.max(0));
+                            }
                             continue;
                         }
                         let hour = chrono::Local::now().hour() as u8;

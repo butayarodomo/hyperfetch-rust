@@ -160,6 +160,7 @@ pub fn compute_path_extension_id(unpacked_dir: &Path) -> String {
 ///
 /// - Path POSIX (`/usr/lib/hyperfetch/hf_host`): mempertahankan separator `/` dengan newline `\n`.
 /// - Path Windows (`C:\...`): tiap `\` digandakan (`\\`) dan line ending CRLF.
+///
 /// `allowed_origins` berisi tepat dua entri: id tetap lalu id turunan path, masing-masing
 /// diakhiri `/`.
 pub fn host_manifest_json(host_exe: &Path, fixed_id: &str, path_id: &str) -> String {

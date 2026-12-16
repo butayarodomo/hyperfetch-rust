@@ -28,7 +28,7 @@ use tokio::sync::{
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::error::{is_retryable, is_timeout, parse_retry_after_seconds, rate_limit_status, wait_before_retry, EngineError, HttpStatusError};
+use crate::engine::error::{is_retryable, is_timeout, rate_limit_status, wait_before_retry, EngineError};
 use crate::engine::http::{build_client_with_proxy, ACCEPT_ENCODING_IDENTITY};
 use crate::engine::plan;
 use crate::engine::probe::{self, ProbeResult};
@@ -316,7 +316,7 @@ impl BufferedFileWriter {
         };
         let io_res = handle
             .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("writer task join error: {e}")))?;
+            .map_err(|e| std::io::Error::other(format!("writer task join error: {e}")))?;
         self.release_held(len as u64);
         io_res?;
         self.pos = write_offset + len as i64;
@@ -699,11 +699,12 @@ impl DownloadRunner {
                         if !self.item.save_path.is_empty() {
                             if let Some(parent) = Path::new(&self.item.save_path).parent() {
                                 let cand = parent.join(&clean_name);
-                                let unique = format::ensure_unique_path(
+                                let unique = format::ensure_unique_download_path(
                                     &cand,
                                     Some(Path::new(&self.item.save_path)),
+                                    &[],
                                 );
-                                self.item.save_path = unique.to_string_lossy().into_owned();
+                                relocate_initial_save_path(&mut self.item, unique);
                             }
                         }
                     }
@@ -1096,14 +1097,22 @@ fn apply_probe(item: &mut DownloadItem, probe: &ProbeResult, dir: &Path) {
                 dir.to_path_buf()
             };
             let candidate = candidate_dir.join(&item.file_name);
-            let chosen = format::ensure_unique_path(&candidate, Some(Path::new(&item.save_path)));
-            item.save_path = chosen.to_string_lossy().into_owned();
+            let chosen = format::ensure_unique_download_path(
+                &candidate,
+                Some(Path::new(&item.save_path)),
+                &[],
+            );
+            relocate_initial_save_path(item, chosen);
         }
     }
 
     if item.save_path.is_empty() && !item.file_name.is_empty() {
         let candidate = Path::new(dir).join(&item.file_name);
-        let chosen = format::ensure_unique_path(&candidate, Some(Path::new(&item.save_path)));
+        let chosen = format::ensure_unique_download_path(
+            &candidate,
+            Some(Path::new(&item.save_path)),
+            &[],
+        );
         item.save_path = chosen.to_string_lossy().into_owned();
     }
     if item.category.is_empty() && !item.file_name.is_empty() {
@@ -1335,7 +1344,6 @@ async fn one_attempt(
 
     if let Some(c) = coding {
         let mut resp = resp;
-        let declared_coded_len = content_length(&resp);
         let n = match stream_decode_to_file(
             &c,
             &mut resp,
@@ -1343,7 +1351,6 @@ async fn one_attempt(
             cancel,
             item,
             tx,
-            declared_coded_len,
             limiters,
         )
         .await
@@ -2068,35 +2075,30 @@ fn content_coding(resp: &reqwest::Response) -> Option<String> {
     })
 }
 
+/// Perbarui `item.save_path` saat nama berkas baru terdeteksi dari resolver/probe pada awal
+/// unduhan (`downloaded_bytes == 0`), sekaligus menghapus berkas `.hyperfetch.json` yatim
+/// dari path placeholder sebelumnya (mis. `download.bin.hyperfetch.json`).
+fn relocate_initial_save_path(item: &mut DownloadItem, chosen: PathBuf) {
+    let new_save = chosen.to_string_lossy().into_owned();
+    if !item.save_path.is_empty() && item.save_path != new_save && item.downloaded_bytes == 0 {
+        let old_save = &item.save_path;
+        let old_part = format!("{old_save}.hfpart");
+        if !Path::new(old_save).exists() && !Path::new(&old_part).exists() {
+            let _ = std::fs::remove_file(format!("{old_save}.hyperfetch.json"));
+        }
+    }
+    item.save_path = new_save;
+}
+
 /// `(start, total)` dari header `Content-Range` (`bytes START-END/TOTAL`).
 fn parse_content_range(raw: Option<&str>) -> Option<(i64, i64)> {
-    let raw = raw?.trim();
-    let value = match raw.get(..5) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("bytes") => raw[5..].trim(),
-        _ => raw,
-    };
-    let (range_part, total_part) = value.split_once('/')?;
-    let (start_part, _end_part) = range_part.trim().split_once('-')?;
-    let start = start_part.trim().parse::<i64>().ok()?;
-    let total = total_part.trim().parse::<i64>().ok().unwrap_or(0);
-    Some((start, total))
+    let (start, _end, total) = probe::try_parse_content_range(raw?);
+    Some((start?, total.unwrap_or(0)))
 }
 
 /// Bungkus jawaban non-2xx jadi `EngineError::Http` termasuk `Retry-After` mentah.
 fn http_status_error(resp: &reqwest::Response) -> EngineError {
-    let status = resp.status().as_u16();
-    let message = resp.status().canonical_reason().unwrap_or("").to_string();
-    let retry_after_seconds = resp
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .map(parse_retry_after_seconds)
-        .unwrap_or(0);
-    EngineError::Http(HttpStatusError {
-        status,
-        message,
-        retry_after_seconds,
-    })
+    probe::http_status_error(resp)
 }
 
 /// Status redirect yang bisa muncul di jalur unduhan hanya bila klien TIDAK
@@ -2339,9 +2341,9 @@ async fn stream_decode_to_file(
     cancel: &watch::Receiver<bool>,
     item: &mut DownloadItem,
     tx: &ProgressTx,
-    declared_coded_len: Option<i64>,
     limiters: &Limiters,
 ) -> Result<i64, Attempt> {
+    let declared_coded_len = content_length(resp);
     let mut decoder = CodedDecoder::new(coding).map_err(Attempt::Fatal)?;
     let mut out = vec![0u8; CODED_READ_BUFFER];
     let mut written: i64 = 0;
@@ -3374,6 +3376,7 @@ async fn attempt_segment(
     let file = match std::fs::OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&view.save_path)
     {
         Ok(f) => Arc::new(f),
@@ -3573,7 +3576,7 @@ pub fn segment_response_is_valid(
     let Some(raw) = content_range else {
         return Err("206 response carried no usable Content-Range header".to_string());
     };
-    let (start, end, remote_total) = parse_content_range_parts(raw);
+    let (start, end, remote_total) = probe::try_parse_content_range(raw);
     let Some(start) = start else {
         return Err("206 response carried no usable Content-Range header".to_string());
     };
@@ -3597,30 +3600,6 @@ pub fn segment_response_is_valid(
         }
     }
     Ok(())
-}
-
-/// `(start, end, total)` dari header `Content-Range`; tiap bagian `None` bila tak terbaca
-/// (paritas `TryParseContentRange`). `total` hanya diisi bila `> 0`.
-fn parse_content_range_parts(raw: &str) -> (Option<i64>, Option<i64>, Option<i64>) {
-    let value = raw.trim();
-    let value = match value.get(..5) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("bytes") => value[5..].trim(),
-        _ => value,
-    };
-    let Some(slash) = value.rfind('/') else {
-        return (None, None, None);
-    };
-    let range_part = value[..slash].trim();
-    let total_part = value[slash + 1..].trim();
-    let Some(dash) = range_part.find('-') else {
-        return (None, None, None);
-    };
-    let Ok(start) = range_part[..dash].trim().parse::<i64>() else {
-        return (None, None, None);
-    };
-    let end = range_part[dash + 1..].trim().parse::<i64>().ok();
-    let total = total_part.parse::<i64>().ok().filter(|t| *t > 0);
-    (Some(start), end, total)
 }
 
 /// Potong jumlah koneksi efektif separuh setelah dua kejadian rate-limit; tidak pernah naik

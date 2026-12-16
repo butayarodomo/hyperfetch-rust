@@ -68,7 +68,16 @@ pub async fn check_latest_release(
         .get("html_url")
         .and_then(|v| v.as_str())
         .unwrap_or("")
+        .trim()
         .to_string();
+    if !html_url.is_empty() {
+        let valid_scheme = url::Url::parse(&html_url)
+            .ok()
+            .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
+        if !valid_scheme {
+            return Err("Invalid release URL scheme in update response".to_string());
+        }
+    }
     let notes = json
         .get("body")
         .and_then(|v| v.as_str())
