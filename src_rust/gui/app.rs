@@ -20,9 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::app::manager::{CaptureRequest, DownloadManager};
-use crate::format::{
-    format_bytes, format_speed, format_speed_button_label, format_speed_limit_short,
-};
+use crate::format::{format_bytes, format_speed, kbps_to_mbps};
 use crate::gui::tray::{set_tooltip, tooltip_text_detailed, TrayCommand};
 use crate::gui::viewmodel::{self, parse_start_hidden, PopupState, RowEvent, UiState};
 use crate::gui::{dialogs, icon, icons, table, task_window, theme, widgets};
@@ -99,9 +97,6 @@ pub const CATEGORIES: [&str; 9] = [
     "Finished",
     "Unfinished",
 ];
-
-/// Preset speed limiter; satu sumber dengan menu tray (`MainForm.cs:581`).
-pub use crate::gui::tray::SPEED_PRESETS_KBPS;
 
 /// Label tombol toolbar berurutan (paritas `MainForm.cs:291-309`).
 pub const TOOLBAR_BUTTONS: [&str; 6] = [
@@ -203,8 +198,6 @@ pub struct ShellState {
     pub options_dialog: bool,
     /// Dialog panduan instalasi Chrome Extension sedang terbuka.
     pub extension_dialog: bool,
-    /// Dialog Speed Limiter Custom sedang terbuka.
-    pub custom_speed_dialog: bool,
     /// `ExitApplication` diminta.
     pub exit_requested: bool,
 }
@@ -223,7 +216,6 @@ impl ShellState {
             add_url_dialog: false,
             options_dialog: false,
             extension_dialog: false,
-            custom_speed_dialog: false,
             exit_requested: false,
         }
     }
@@ -278,30 +270,6 @@ impl ShellState {
     }
 }
 
-/// Parse input custom speed limit (`KB/s` atau `MB/s`, menerima `.` atau `,` desimal)
-/// ke bilangan bulat `KB/s` dijepit `0..=MAX_SPEED_LIMIT_KBPS`.
-pub fn parse_custom_speed_kbps(raw: &str, use_mbps: bool) -> Result<u32, String> {
-    let normalized = raw.trim().replace(',', ".");
-    if normalized.is_empty() {
-        return Err("Enter a speed limit (0 = Unlimited).".to_string());
-    }
-    let val: f64 = normalized
-        .parse()
-        .map_err(|_| "Invalid number — enter a value such as 512 or 2.5.".to_string())?;
-    if !val.is_finite() || val < 0.0 {
-        return Err("Speed limit cannot be negative.".to_string());
-    }
-    if val == 0.0 {
-        return Ok(0);
-    }
-    let kbps = if use_mbps { val * 1024.0 } else { val };
-    let rounded = kbps.round();
-    if !rounded.is_finite() || rounded >= dialogs::MAX_SPEED_LIMIT_KBPS as f64 {
-        return Ok(dialogs::MAX_SPEED_LIMIT_KBPS as u32);
-    }
-    Ok((rounded as u32).max(1))
-}
-
 /// State awal dari argumen command line — `--tray`/`--hidden`/... menyembunyikan dashboard
 /// (`parse_start_hidden`, `Models.cs:98-131`).
 pub fn initial_state(args: &[String]) -> ShellState {
@@ -309,12 +277,12 @@ pub fn initial_state(args: &[String]) -> ShellState {
 }
 
 /// Teks footer `≣ N   ↓ speed` — paritas `MainForm.cs:1089-1099`: laju hanya ditampilkan bila
-/// ada unduhan berjalan, selain itu `"0.00 MB/s"`; `N` = jumlah seluruh item queue.
+/// ada unduhan berjalan, selain itu `"0.00 Mbps"`; `N` = jumlah seluruh item queue.
 pub fn footer_label(total_items: usize, active: usize, total_speed_bps: f64) -> String {
     let speed = if active > 0 {
         format_speed(total_speed_bps)
     } else {
-        "0.00 MB/s".to_string()
+        "0.00 Mbps".to_string()
     };
     format!("≣ {total_items}   ↓ {speed}")
 }
@@ -324,6 +292,10 @@ enum PopupCommand {
     OpenAction(String, viewmodel::OpenKind),
     CloseTask(String),
     SetPartInfo(String, bool),
+    SetTaskTab(String, task_window::TaskTab),
+    ApplyTaskSettings(String, Box<task_window::TaskSettingsForm>),
+    ResetTaskSettings(String),
+    OpenMoreSettings(String, Box<task_window::TaskSettingsForm>),
     ShowDetails(String),
     OpenRefreshUrl(String),
     ConfirmCapture {
@@ -351,6 +323,8 @@ struct ViewportSettle {
 struct PopupBridge {
     items: HashMap<String, DownloadItem>,
     popups: HashMap<String, PopupState>,
+    task_tabs: HashMap<String, task_window::TaskTab>,
+    task_settings: HashMap<String, task_window::TaskSettingsForm>,
     captures: HashMap<u64, dialogs::CaptureConfirmForm>,
     viewport_settle: HashMap<egui::ViewportId, ViewportSettle>,
     commands: Vec<PopupCommand>,
@@ -425,12 +399,12 @@ pub struct HyperFetchApp {
     total_speed_bps: f64,
     /// Teks tooltip tray terakhir yang dikirim (hindari panggilan `NIM_MODIFY` berulang jika sama).
     last_tooltip: Option<String>,
-    /// Input dialog Custom Speed Limit.
-    custom_speed_input: String,
-    /// `true` bila input Custom Speed Limit dalam satuan MB/s (`1 MB/s = 1024 KB/s`).
-    custom_speed_mbps: bool,
-    /// Pesan validasi pada dialog Custom Speed Limit.
-    custom_speed_error: Option<String>,
+    /// Tab aktif per jendela progress unduhan (`Info` / `Settings`).
+    task_tabs: HashMap<String, task_window::TaskTab>,
+    /// Draft Settings per jendela progress unduhan (dipertahankan saat Cancel `More...`).
+    task_settings_drafts: HashMap<String, task_window::TaskSettingsForm>,
+    /// Item asal saat `Settings` penuh dibuka lewat tombol `More...` pada jendela task.
+    more_origin_item_id: Option<String>,
     /// Umpan balik aksi dari dialog panduan Google Chrome Extension `(ok, pesan)`.
     extension_status: Option<(bool, String)>,
     /// Item contoh HANYA untuk jalur `--capture-preview` (lihat [`Self::with_capture_items`]).
@@ -476,11 +450,7 @@ impl HyperFetchApp {
             width: icon_w,
             height: icon_h,
         });
-        let custom_speed_input = if config.speed_limit_kbps > 0 {
-            config.speed_limit_kbps.to_string()
-        } else {
-            String::new()
-        };
+
         Self {
             manager,
             shell,
@@ -526,9 +496,9 @@ impl HyperFetchApp {
             active_items: 0,
             total_speed_bps: 0.0,
             last_tooltip: None,
-            custom_speed_input,
-            custom_speed_mbps: false,
-            custom_speed_error: None,
+            task_tabs: HashMap::new(),
+            task_settings_drafts: HashMap::new(),
+            more_origin_item_id: None,
             extension_status: None,
             capture_items: None,
             capture_selected: None,
@@ -612,7 +582,17 @@ impl HyperFetchApp {
         }
         if let Some(cap) = effect.set_speed_limit {
             self.config.speed_limit_kbps = cap as i32;
-            self.options_form.speed_limit_kbps = dialogs::clamp_speed_limit_kbps(cap as i32);
+            self.options_form.speed_limit_mbps =
+                dialogs::clamp_speed_limit_mbps(kbps_to_mbps(cap as i32));
+            for draft in self.task_settings_drafts.values_mut() {
+                if !draft.dirty {
+                    draft.speed_limit_mbps = if cap > 0 {
+                        crate::format::format_mbps_value(kbps_to_mbps(cap as i32))
+                    } else {
+                        "0".to_string()
+                    };
+                }
+            }
             self.manager.update_config(self.config.clone());
             self.persist_config();
         }
@@ -1026,77 +1006,7 @@ impl HyperFetchApp {
                             self.persist_config();
                         }
 
-                        ui.add_space(6.0);
-                        let speed_label =
-                            format_speed_button_label(self.shell.speed_limit_kbps as i32);
-                        let speed_resp = header_speed_pill_button(
-                            ui,
-                            p,
-                            &speed_label,
-                            self.shell.speed_limit_kbps > 0,
-                        );
-                        egui::Popup::menu(&speed_resp)
-                            .gap(4.0)
-                            .show(|ui| {
-                                for cap in SPEED_PRESETS_KBPS {
-                                    let label = if cap == 0 {
-                                        "Unlimited".to_string()
-                                    } else {
-                                        format_speed_limit_short(cap as i32)
-                                    };
-                                    if ui
-                                        .selectable_label(
-                                            self.shell.speed_limit_kbps == cap,
-                                            label,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.handle_tray_event(
-                                            TrayCommand::SetSpeedLimit(cap),
-                                        );
-                                        self.persist_config();
-                                        ui.close();
-                                    }
-                                }
-                                ui.separator();
-                                let is_custom = self.shell.speed_limit_kbps > 0
-                                    && !SPEED_PRESETS_KBPS
-                                        .contains(&self.shell.speed_limit_kbps);
-                                let custom_label = if is_custom {
-                                    format!(
-                                        "Custom ({})...",
-                                        format_speed_limit_short(
-                                            self.shell.speed_limit_kbps as i32
-                                        )
-                                    )
-                                } else {
-                                    "Custom...".to_string()
-                                };
-                                if ui.selectable_label(is_custom, custom_label).clicked() {
-                                    if self.shell.speed_limit_kbps >= 1024
-                                        && self.shell.speed_limit_kbps.is_multiple_of(1024)
-                                    {
-                                        self.custom_speed_mbps = true;
-                                        self.custom_speed_input =
-                                            (self.shell.speed_limit_kbps / 1024)
-                                                .to_string();
-                                    } else {
-                                        self.custom_speed_mbps = false;
-                                        self.custom_speed_input = if self
-                                            .shell
-                                            .speed_limit_kbps
-                                            == 0
-                                        {
-                                            String::new()
-                                        } else {
-                                            self.shell.speed_limit_kbps.to_string()
-                                        };
-                                    }
-                                    self.custom_speed_error = None;
-                                    self.shell.custom_speed_dialog = true;
-                                    ui.close();
-                                }
-                            });
+
                     });
                 });
                 ui.painter().hline(
@@ -1422,6 +1332,7 @@ impl HyperFetchApp {
                 }
             }
             "Settings" => {
+                self.more_origin_item_id = None;
                 self.options_form = dialogs::options_from_config(&self.config);
                 self.shell.options_dialog = true;
             }
@@ -1594,7 +1505,6 @@ impl HyperFetchApp {
     fn has_in_app_modal(&self) -> bool {
         self.shell.add_url_dialog
             || self.shell.options_dialog
-            || self.shell.custom_speed_dialog
             || self.shell.extension_dialog
             || self.batch_form.is_some()
             || self.refresh_form.is_some()
@@ -1648,18 +1558,16 @@ impl HyperFetchApp {
                             let conns = result.connections;
                             let handle = tokio::runtime::Handle::current();
                             handle.spawn(async move {
+                                let pol = crate::host_rules::resolve_host_policy(&url, &cfg.host_rules);
+                                let proxy_override = pol.proxy_url.or_else(|| cfg.proxy_url.clone());
                                 let (client, _proxy_bridge) =
                                     crate::engine::http::build_client_with_proxy(
-                                        cfg.proxy_url.as_deref(),
+                                        proxy_override.as_deref(),
                                         cfg.use_system_proxy,
                                     )
                                     .await
                                     .unwrap_or_else(|_| (crate::engine::http::build_client(), None));
-                                let mut rctx = crate::resolvers::ResolveContext::new(client, app_dir);
-                                rctx.gofile_token = cfg.gofile_token.clone();
-                                if let Some(salt) = cfg.gofile_wt_salt.as_deref() {
-                                    rctx.gofile_wt_salt = salt.to_string();
-                                }
+                                let rctx = crate::resolvers::ResolveContext::new(client, app_dir);
                                 match reg.resolve(&url, &rctx).await {
                                     Ok(res) if !res.files.is_empty() => {
                                         let _ = tx.send((res, conns, start_now, save_dir)).await;
@@ -1719,11 +1627,36 @@ impl HyperFetchApp {
                     self.persist_config();
                     theme::set_mode(&self.config.theme_mode);
                     self.shell.theme_mode = self.config.theme_mode.clone();
+                    if let Some(origin_id) = self.more_origin_item_id.take() {
+                        if let Some(draft) = self.task_settings_drafts.get(&origin_id).cloned() {
+                            let _ = self
+                                .manager
+                                .set_item_connections(&origin_id, draft.connections);
+                        }
+                        if let Some(item) = self.shell.ui.items.iter().find(|it| it.id == origin_id) {
+                            let mut fresh =
+                                task_window::TaskSettingsForm::from_state(&self.config, item);
+                            if let Some(prev) = self.task_settings_drafts.get(&origin_id) {
+                                fresh.connections = prev.connections;
+                            }
+                            self.task_settings_drafts.insert(origin_id.clone(), fresh.clone());
+                            self.popup_bridge
+                                .lock()
+                                .unwrap()
+                                .task_settings
+                                .insert(origin_id, fresh);
+                        }
+                    }
                     self.shell.options_dialog = false;
                 }
-                dialogs::OptionsAction::Cancel => self.shell.options_dialog = false,
+                dialogs::OptionsAction::Cancel => {
+                    // Preserve unsaved edits in the task window Settings tab when canceling More...
+                    self.more_origin_item_id = None;
+                    self.shell.options_dialog = false;
+                }
                 dialogs::OptionsAction::None => {
                     if !open {
+                        self.more_origin_item_id = None;
                         self.shell.options_dialog = false;
                     }
                 }
@@ -1830,9 +1763,10 @@ impl HyperFetchApp {
             match action {
                 dialogs::PropertiesAction::Save => {
                     let _ = self.manager.set_item_priority(&form.item_id, form.priority);
-                    let _ = self
-                        .manager
-                        .set_item_speed_limit(&form.item_id, form.speed_limit_kbps);
+                    let _ = self.manager.set_item_speed_limit(
+                        &form.item_id,
+                        crate::format::mbps_to_kbps(form.speed_limit_mbps),
+                    );
                     let h = if form.expected_hash.trim().is_empty() {
                         None
                     } else {
@@ -1945,85 +1879,6 @@ impl HyperFetchApp {
                     }
                     _ => {}
                 }
-            }
-        }
-
-        if self.shell.custom_speed_dialog {
-            let mut open = true;
-            let mut submit = false;
-            let mut set_unlimited = false;
-            let mut close = false;
-            centered_modal_window("Custom Speed Limit", 440.0)
-                .open(&mut open)
-                .show(ui.ctx(), |ui| {
-                    ui.label(
-                        egui::RichText::new("Set global bandwidth cap across all active downloads.")
-                            .size(12.0)
-                            .color(p.text_secondary),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.selectable_value(&mut self.custom_speed_mbps, true, "MB/s");
-                            ui.selectable_value(&mut self.custom_speed_mbps, false, "KB/s");
-                            ui.add_space(6.0);
-                            let field_w = ui.available_width().max(120.0);
-                            widgets::text_field_sized(
-                                ui,
-                                p,
-                                "0 = Unlimited (e.g. 1500 or 2.5)",
-                                &mut self.custom_speed_input,
-                                field_w,
-                            );
-                        });
-                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            submit = true;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("1 MB/s = 1024 KB/s · Max 1,000,000 KB/s")
-                            .size(10.5)
-                            .color(p.text_muted),
-                    );
-                    if let Some(err) = &self.custom_speed_error {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new(err).size(11.5).color(p.accent_danger));
-                    }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Apply").clicked() {
-                            submit = true;
-                        }
-                        if ui.button("Unlimited").clicked() {
-                            set_unlimited = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-
-            if set_unlimited {
-                self.handle_tray_event(TrayCommand::SetSpeedLimit(0));
-                self.persist_config();
-                self.custom_speed_error = None;
-                self.shell.custom_speed_dialog = false;
-            } else if submit {
-                match parse_custom_speed_kbps(&self.custom_speed_input, self.custom_speed_mbps) {
-                    Ok(kbps) => {
-                        self.handle_tray_event(TrayCommand::SetSpeedLimit(kbps));
-                        self.persist_config();
-                        self.custom_speed_error = None;
-                        self.shell.custom_speed_dialog = false;
-                    }
-                    Err(err) => {
-                        self.custom_speed_error = Some(err);
-                    }
-                }
-            } else if close || !open {
-                self.custom_speed_error = None;
-                self.shell.custom_speed_dialog = false;
             }
         }
 
@@ -2242,6 +2097,63 @@ impl HyperFetchApp {
                         p.part_info_expanded = expanded;
                     }
                 }
+                PopupCommand::SetTaskTab(id, tab) => {
+                    self.task_tabs.insert(id, tab);
+                }
+                PopupCommand::ApplyTaskSettings(id, draft) => {
+                    if let Ok((new_cfg, conns)) = draft.apply_into_config(&self.config) {
+                        self.config = new_cfg.clone();
+                        self.manager.update_config(new_cfg);
+                        let _ = self.manager.set_item_connections(&id, conns);
+                        self.shell.speed_limit_kbps = self.config.speed_limit_kbps.max(0) as u32;
+                        self.options_form = dialogs::options_from_config(&self.config);
+                        self.persist_config();
+                        let mut clean = *draft;
+                        clean.dirty = false;
+                        clean.validation_error = None;
+                        clean.proxy_url = self.config.proxy_url.clone().unwrap_or_default();
+                        clean.speed_limit_mbps = if self.config.speed_limit_kbps > 0 {
+                            crate::format::format_mbps_value(kbps_to_mbps(
+                                self.config.speed_limit_kbps,
+                            ))
+                        } else {
+                            "0".to_string()
+                        };
+                        clean.connections = conns;
+                        self.task_settings_drafts.insert(id.clone(), clean.clone());
+                        self.popup_bridge
+                            .lock()
+                            .unwrap()
+                            .task_settings
+                            .insert(id, clean);
+                        need_refresh = true;
+                    }
+                }
+                PopupCommand::ResetTaskSettings(id) => {
+                    if let Some(item) = self.shell.ui.items.iter().find(|it| it.id == id) {
+                        let fresh = task_window::TaskSettingsForm::from_state(&self.config, item);
+                        self.task_settings_drafts.insert(id.clone(), fresh.clone());
+                        self.popup_bridge
+                            .lock()
+                            .unwrap()
+                            .task_settings
+                            .insert(id, fresh);
+                    }
+                }
+                PopupCommand::OpenMoreSettings(id, draft) => {
+                    // Keep the unsaved draft intact so canceling More... preserves it.
+                    self.task_settings_drafts.insert(id.clone(), *draft.clone());
+                    self.popup_bridge
+                        .lock()
+                        .unwrap()
+                        .task_settings
+                        .insert(id.clone(), *draft.clone());
+                    self.options_form = dialogs::options_from_config(&self.config);
+                    draft.copy_into_options_form(&mut self.options_form);
+                    self.more_origin_item_id = Some(id);
+                    self.shell.options_dialog = true;
+                    self.restore_pending = true;
+                }
                 PopupCommand::ShowDetails(id) => {
                     if let Some(p) = self.shell.ui.popup_get_mut(&id) {
                         p.manual_details = true;
@@ -2306,10 +2218,31 @@ impl HyperFetchApp {
             if let Some(item) = self.shell.ui.items.iter().find(|it| &it.id == id).cloned() {
                 self.shell.ui.tick_popup(&item);
                 let popup = self.shell.ui.popup_for(&item).clone();
+                let tab = *self
+                    .task_tabs
+                    .entry(id.clone())
+                    .or_insert(task_window::TaskTab::Info);
+                let draft = self
+                    .task_settings_drafts
+                    .entry(id.clone())
+                    .or_insert_with(|| task_window::TaskSettingsForm::from_state(&self.config, &item))
+                    .clone();
+                guard.task_tabs.entry(id.clone()).or_insert(tab);
+                guard.task_settings.entry(id.clone()).or_insert(draft);
                 guard.items.insert(id.clone(), item);
                 guard.popups.insert(id.clone(), popup);
             }
         }
+        guard
+            .task_tabs
+            .retain(|id, _| active_ids.iter().any(|a| a == id));
+        guard
+            .task_settings
+            .retain(|id, _| active_ids.iter().any(|a| a == id));
+        self.task_tabs
+            .retain(|id, _| active_ids.iter().any(|a| a == id));
+        self.task_settings_drafts
+            .retain(|id, _| active_ids.iter().any(|a| a == id));
         let mut valid_vp_ids: HashSet<egui::ViewportId> = HashSet::new();
         for entry in &self.pending_captures {
             valid_vp_ids.insert(egui::ViewportId::from_hash_of((
@@ -2534,11 +2467,17 @@ impl HyperFetchApp {
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                     return;
                 }
-                let (item_opt, popup_opt) = {
+                let (item_opt, popup_opt, tab_before, settings_opt) = {
                     let guard = bridge.lock().unwrap();
                     (
                         guard.items.get(&item_id).cloned(),
                         guard.popups.get(&item_id).cloned(),
+                        guard
+                            .task_tabs
+                            .get(&item_id)
+                            .copied()
+                            .unwrap_or(task_window::TaskTab::Info),
+                        guard.task_settings.get(&item_id).cloned(),
                     )
                 };
                 let Some(item) = item_opt else {
@@ -2548,6 +2487,9 @@ impl HyperFetchApp {
                     popup_opt.unwrap_or_else(|| PopupState::new(&item_id));
                 let mut local_state = UiState::new();
                 local_state.insert_popup(popup_before.clone());
+                let mut active_tab = tab_before;
+                let mut settings_form = settings_opt
+                    .unwrap_or_else(|| task_window::TaskSettingsForm::from_state(&AppConfig::default(), &item));
 
                 let mut action = task_window::TaskWindowAction::None;
                 egui::CentralPanel::default()
@@ -2557,10 +2499,12 @@ impl HyperFetchApp {
                             .inner_margin(egui::Margin::same(14)),
                     )
                     .show(ui, |ui| {
-                        action = task_window::draw_task_window_interactive(
+                        action = task_window::draw_task_window_with_settings(
                             ui,
                             &mut local_state,
                             &item,
+                            &mut active_tab,
+                            &mut settings_form,
                         );
                     });
 
@@ -2570,6 +2514,14 @@ impl HyperFetchApp {
                     .unwrap_or_else(|| popup_before.clone());
                 let mut wake_root = false;
                 let mut guard = bridge.lock().unwrap();
+                guard.task_tabs.insert(item_id.clone(), active_tab);
+                guard.task_settings.insert(item_id.clone(), settings_form.clone());
+                if active_tab != tab_before {
+                    guard
+                        .commands
+                        .push(PopupCommand::SetTaskTab(item_id.clone(), active_tab));
+                    wake_root = true;
+                }
                 if popup_after.part_info_expanded != popup_before.part_info_expanded {
                     guard.commands.push(PopupCommand::SetPartInfo(
                         item_id.clone(),
@@ -2612,6 +2564,24 @@ impl HyperFetchApp {
                         guard
                             .commands
                             .push(PopupCommand::OpenRefreshUrl(item_id.clone()));
+                        wake_root = true;
+                    }
+                    task_window::TaskWindowAction::ApplySettings(draft) => {
+                        guard
+                            .commands
+                            .push(PopupCommand::ApplyTaskSettings(item_id.clone(), draft));
+                        wake_root = true;
+                    }
+                    task_window::TaskWindowAction::ResetSettings => {
+                        guard
+                            .commands
+                            .push(PopupCommand::ResetTaskSettings(item_id.clone()));
+                        wake_root = true;
+                    }
+                    task_window::TaskWindowAction::OpenMoreSettings(draft) => {
+                        guard
+                            .commands
+                            .push(PopupCommand::OpenMoreSettings(item_id.clone(), draft));
                         wake_root = true;
                     }
                     task_window::TaskWindowAction::None => {}
@@ -3049,85 +3019,6 @@ fn header_pill_button_tinted(
     resp
 }
 
-/// Pil dropdown Speed Limit di kanan bilah header (tinggi 28px seragam dengan Search & Theme).
-fn header_speed_pill_button(
-    ui: &mut egui::Ui,
-    p: &theme::Palette,
-    label: &str,
-    active_limit: bool,
-) -> egui::Response {
-    let font_id = egui::FontId::proportional(11.5);
-    let temp_color = if active_limit {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
-    let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font_id, temp_color));
-    let w = (11.0 + 13.0 + 6.0 + galley.size().x + 6.0 + 9.0 + 11.0).ceil();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), egui::Sense::click());
-    let hovered = resp.hovered();
-    let painter = ui.painter();
-
-    painter.rect_filled(
-        rect,
-        14.0,
-        if hovered { p.hover_wash } else { p.bg_surface },
-    );
-    painter.rect_stroke(
-        rect,
-        14.0,
-        egui::Stroke::new(
-            1.0,
-            if hovered {
-                p.border_strong
-            } else if active_limit {
-                p.accent_primary
-            } else {
-                p.border_subtle
-            },
-        ),
-        egui::StrokeKind::Inside,
-    );
-
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.min.x + 11.0 + 6.5, rect.center().y),
-        egui::vec2(13.0, 13.0),
-    );
-    icons::draw_icon(
-        painter,
-        icon_rect,
-        "speed",
-        if hovered || active_limit {
-            p.accent_on_surface
-        } else {
-            p.accent_cyan
-        },
-    );
-
-    let text_pos = egui::pos2(
-        rect.min.x + 11.0 + 13.0 + 6.0,
-        rect.center().y - galley.size().y * 0.5,
-    );
-    let final_color = if hovered || active_limit {
-        p.text_primary
-    } else {
-        p.text_secondary
-    };
-    painter.galley(text_pos, galley, final_color);
-
-    let chev_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.max.x - 11.0 - 4.5, rect.center().y + 0.5),
-        egui::vec2(9.0, 9.0),
-    );
-    icons::draw_icon(
-        painter,
-        chev_rect,
-        "chevron_down",
-        if hovered { p.text_primary } else { p.text_muted },
-    );
-    resp
-}
-
 /// Brand emblem logo resmi Hyperfetch di kiri header (identik dengan ikon tray/window/installer,
 /// sambil tetap menjaga piksel `(5, 5)` sebagai `bg_canvas` polos).
 fn draw_header_brand(
@@ -3347,7 +3238,6 @@ mod tests {
     fn reset_modals(app: &mut HyperFetchApp) {
         app.shell.add_url_dialog = false;
         app.shell.options_dialog = false;
-        app.shell.custom_speed_dialog = false;
         app.shell.extension_dialog = false;
         app.batch_form = None;
         app.refresh_form = None;
@@ -3401,7 +3291,7 @@ mod tests {
                             expected_hash: format!("sha256:{sha}"),
                             sha256_hash: sha.clone(),
                             priority: 5,
-                            speed_limit_kbps: 2048,
+                            speed_limit_mbps: 16.0,
                         });
                     }
                 }),
@@ -3454,13 +3344,6 @@ mod tests {
                             30,
                         ),
                     });
-                }),
-            ),
-            (
-                "Custom Speed Limit",
-                Box::new(|a| {
-                    a.shell.custom_speed_dialog = true;
-                    a.custom_speed_input = "2048".into();
                 }),
             ),
             (
@@ -3560,7 +3443,7 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|| dir.join("modal_pngs"));
 
-        // 1) Settings modal showing `Hyperfetch v1.4.1` footer + 5 tabs
+        // 1) Settings modal showing `Hyperfetch v1.4.2` footer + 5 tabs
         let settings_png = out_root.join("hyperfetch_v141_settings_modal.png");
         app.shell.options_dialog = true;
         let ctx_settings = egui::Context::default();

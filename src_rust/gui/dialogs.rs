@@ -19,8 +19,12 @@ use url::Url;
 
 use crate::app::manager::CaptureRequest;
 use crate::batch::{parse_ef2_entries, parse_txt_urls, MAX_BATCH_URLS};
-use crate::format::{category_of, extract_file_name_from_uri, format_bytes};
+use crate::format::{
+    category_of, extract_file_name_from_uri, format_bytes, format_mbps_value, kbps_to_mbps,
+    mbps_to_kbps, parse_speed_limit_mbps_to_kbps, MAX_SPEED_LIMIT_KBPS, MAX_SPEED_LIMIT_MBPS,
+};
 use crate::models::{post_action, AppConfig, DownloadItem, HostRule};
+use crate::proxy::try_validate_proxy_url;
 use crate::resolvers::ResolvedFile;
 
 use super::{icons, theme, widgets};
@@ -29,17 +33,24 @@ use super::{icons, theme, widgets};
 pub const MIN_CONNECTIONS: i32 = 1;
 /// Batas atas koneksi (`Dialogs.cs:112`).
 pub const MAX_CONNECTIONS: i32 = 32;
-/// Batas atas speed limiter KB/s (`Dialogs.cs:275`).
-pub const MAX_SPEED_LIMIT_KBPS: i32 = 1_000_000;
 
 /// Jepit koneksi ke `1..=32` (paritas `NumericUpDown`).
 pub fn clamp_connections(value: i32) -> i32 {
     value.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS)
 }
 
-/// Jepit speed limiter ke `0..=1_000_000` KB/s (paritas `NumericUpDown`).
+/// Jepit speed limiter ke `0..=MAX_SPEED_LIMIT_KBPS` KB/s.
 pub fn clamp_speed_limit_kbps(value: i32) -> i32 {
     value.clamp(0, MAX_SPEED_LIMIT_KBPS)
+}
+
+/// Jepit speed limiter ke `0.0..=MAX_SPEED_LIMIT_MBPS` Mbps.
+pub fn clamp_speed_limit_mbps(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        0.0
+    } else {
+        value.min(MAX_SPEED_LIMIT_MBPS)
+    }
 }
 
 /// Isi form Add URL — field widget persis `AddDownloadDialog`.
@@ -56,8 +67,8 @@ pub struct AddUrlForm {
     pub expected_hash: String,
     /// Prioritas antrean (-10..=10, lebih tinggi diprioritaskan).
     pub priority: i32,
-    /// Batas kecepatan per item KB/s (`0` = ikuti limiter global/host).
-    pub speed_limit_kbps: i32,
+    /// Batas kecepatan per item dalam Mbps (`0` = ikuti limiter global/host).
+    pub speed_limit_mbps: f64,
     pub connections: i32,
     pub start_immediately: bool,
 }
@@ -80,7 +91,7 @@ impl AddUrlForm {
             referer: String::new(),
             expected_hash: String::new(),
             priority: 0,
-            speed_limit_kbps: 0,
+            speed_limit_mbps: 0.0,
             connections: clamp_connections(cfg.default_connections),
             // C# ctor: `StartImmediately = true` (`Dialogs.cs:28`).
             start_immediately: true,
@@ -134,7 +145,7 @@ pub fn add_url_result(form: &AddUrlForm) -> Result<AddUrlResult, String> {
         referer: trimmed_opt(&form.referer),
         expected_hash: trimmed_opt(&form.expected_hash),
         priority: form.priority.clamp(-10, 10),
-        speed_limit_kbps: clamp_speed_limit_kbps(form.speed_limit_kbps),
+        speed_limit_kbps: mbps_to_kbps(clamp_speed_limit_mbps(form.speed_limit_mbps)),
         connections: clamp_connections(form.connections),
         start_immediately: form.start_immediately,
     })
@@ -173,7 +184,7 @@ pub struct OptionsForm {
     pub active_tab: SettingsTab,
     pub download_dir: String,
     pub connections: i32,
-    pub speed_limit_kbps: i32,
+    pub speed_limit_mbps: f64,
     pub light_theme: bool,
     pub captured_types: String,
     pub excluded_sites: String,
@@ -182,14 +193,13 @@ pub struct OptionsForm {
     pub max_concurrent_downloads: i32,
     pub use_temp_part_file: bool,
     pub proxy_url: String,
-    pub proxy_for_all_requests: bool,
+    pub proxy_error: Option<String>,
     pub use_system_proxy: bool,
-    pub gofile_token: String,
     pub host_rules_text: String,
     pub schedule_enabled: bool,
     pub schedule_start_hour: u8,
     pub schedule_end_hour: u8,
-    pub schedule_speed_limit_kbps: i32,
+    pub schedule_speed_limit_mbps: f64,
     pub auto_resume_on_network_restore: bool,
     pub auto_extract_archives: bool,
     pub scan_with_defender: bool,
@@ -213,7 +223,7 @@ fn format_host_rules(rules: &[HostRule]) -> String {
                     String::new()
                 },
                 if r.speed_limit_kbps > 0 {
-                    r.speed_limit_kbps.to_string()
+                    format_mbps_value(kbps_to_mbps(r.speed_limit_kbps))
                 } else {
                     String::new()
                 },
@@ -245,7 +255,7 @@ fn parse_host_rules(raw: &str) -> Vec<HostRule> {
             .unwrap_or(0);
         let speed = parts
             .get(2)
-            .and_then(|s| s.parse::<i32>().ok())
+            .and_then(|s| parse_speed_limit_mbps_to_kbps(s).ok())
             .map(clamp_speed_limit_kbps)
             .unwrap_or(0);
         let auth = parts
@@ -257,7 +267,7 @@ fn parse_host_rules(raw: &str) -> Vec<HostRule> {
             .get(4)
             .copied()
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .and_then(|s| try_validate_proxy_url(s).ok().flatten());
         out.push(HostRule {
             host_pattern: pat.to_string(),
             max_connections: max_conns,
@@ -275,7 +285,7 @@ pub fn options_from_config(cfg: &AppConfig) -> OptionsForm {
         active_tab: SettingsTab::General,
         download_dir: cfg.base_download_dir.clone(),
         connections: clamp_connections(cfg.default_connections),
-        speed_limit_kbps: clamp_speed_limit_kbps(cfg.speed_limit_kbps),
+        speed_limit_mbps: clamp_speed_limit_mbps(kbps_to_mbps(cfg.speed_limit_kbps)),
         light_theme: theme::mode_is_light(&cfg.theme_mode),
         captured_types: cfg.captured_extensions.clone(),
         excluded_sites: cfg.excluded_hosts.clone().unwrap_or_default(),
@@ -284,14 +294,15 @@ pub fn options_from_config(cfg: &AppConfig) -> OptionsForm {
         max_concurrent_downloads: cfg.max_concurrent_downloads.clamp(1, 16),
         use_temp_part_file: cfg.use_temp_part_file,
         proxy_url: cfg.proxy_url.clone().unwrap_or_default(),
-        proxy_for_all_requests: cfg.proxy_for_all_requests,
+        proxy_error: None,
         use_system_proxy: cfg.use_system_proxy,
-        gofile_token: cfg.gofile_token.clone().unwrap_or_default(),
         host_rules_text: format_host_rules(&cfg.host_rules),
         schedule_enabled: cfg.schedule_enabled,
         schedule_start_hour: cfg.schedule_start_hour.rem_euclid(24) as u8,
         schedule_end_hour: cfg.schedule_end_hour.rem_euclid(24) as u8,
-        schedule_speed_limit_kbps: clamp_speed_limit_kbps(cfg.schedule_speed_limit_kbps),
+        schedule_speed_limit_mbps: clamp_speed_limit_mbps(kbps_to_mbps(
+            cfg.schedule_speed_limit_kbps,
+        )),
         auto_resume_on_network_restore: cfg.auto_resume_on_network_restore,
         auto_extract_archives: cfg.auto_extract_archives,
         scan_with_defender: cfg.scan_with_defender,
@@ -312,7 +323,7 @@ pub fn config_from_options(cfg: &AppConfig, form: &OptionsForm) -> AppConfig {
     let mut out = cfg.clone();
     out.base_download_dir = form.download_dir.trim().to_string();
     out.default_connections = clamp_connections(form.connections);
-    out.speed_limit_kbps = clamp_speed_limit_kbps(form.speed_limit_kbps);
+    out.speed_limit_kbps = mbps_to_kbps(clamp_speed_limit_mbps(form.speed_limit_mbps));
     out.captured_extensions = form.captured_types.trim().to_string();
     out.excluded_hosts = trimmed_opt(&form.excluded_sites);
     out.show_progress_dialog_on_capture = form.open_progress_on_capture;
@@ -320,15 +331,14 @@ pub fn config_from_options(cfg: &AppConfig, form: &OptionsForm) -> AppConfig {
     out.theme_mode = if form.light_theme { "Light" } else { "Dark" }.to_string();
     out.max_concurrent_downloads = form.max_concurrent_downloads.clamp(1, 16);
     out.use_temp_part_file = form.use_temp_part_file;
-    out.proxy_url = trimmed_opt(&form.proxy_url);
-    out.proxy_for_all_requests = form.proxy_for_all_requests;
+    out.proxy_url = try_validate_proxy_url(&form.proxy_url).ok().flatten();
     out.use_system_proxy = form.use_system_proxy;
-    out.gofile_token = trimmed_opt(&form.gofile_token);
     out.host_rules = parse_host_rules(&form.host_rules_text);
     out.schedule_enabled = form.schedule_enabled;
     out.schedule_start_hour = (form.schedule_start_hour % 24) as i32;
     out.schedule_end_hour = (form.schedule_end_hour % 24) as i32;
-    out.schedule_speed_limit_kbps = clamp_speed_limit_kbps(form.schedule_speed_limit_kbps);
+    out.schedule_speed_limit_kbps =
+        mbps_to_kbps(clamp_speed_limit_mbps(form.schedule_speed_limit_mbps));
     out.auto_resume_on_network_restore = form.auto_resume_on_network_restore;
     out.auto_extract_archives = form.auto_extract_archives;
     out.scan_with_defender = form.scan_with_defender;
@@ -618,11 +628,12 @@ pub fn draw_add_url(
             ui.label(egui::RichText::new("Priority").size(11.5).color(p.text_secondary));
             ui.add(egui::DragValue::new(&mut form.priority).range(-10..=10));
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Max KB/s").size(11.5).color(p.text_secondary));
+            ui.label(egui::RichText::new("Max Mbps").size(11.5).color(p.text_secondary));
             ui.add(
-                egui::DragValue::new(&mut form.speed_limit_kbps)
-                    .range(0..=MAX_SPEED_LIMIT_KBPS)
-                    .speed(128.0),
+                egui::DragValue::new(&mut form.speed_limit_mbps)
+                    .range(0.0..=MAX_SPEED_LIMIT_MBPS)
+                    .speed(0.5)
+                    .suffix(" Mbps"),
             );
         });
         ui.add_space(4.0);
@@ -735,13 +746,14 @@ pub fn draw_options(
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Global speed limit (KB/s, 0 = unlimited)")
+                        egui::RichText::new("Global speed limit (Mbps, 0 = unlimited)")
                             .color(p.text_secondary),
                     );
                     ui.add(
-                        egui::DragValue::new(&mut form.speed_limit_kbps)
-                            .range(0..=MAX_SPEED_LIMIT_KBPS)
-                            .speed(256.0),
+                        egui::DragValue::new(&mut form.speed_limit_mbps)
+                            .range(0.0..=MAX_SPEED_LIMIT_MBPS)
+                            .speed(0.5)
+                            .suffix(" Mbps"),
                     );
                 });
 
@@ -750,24 +762,23 @@ pub fn draw_options(
                     egui::RichText::new("Proxy URL (http://, https://, socks5://user:pass@host:port)")
                         .color(p.text_secondary),
                 );
+                let prev_proxy = form.proxy_url.clone();
                 widgets::text_field(ui, p, "socks5://127.0.0.1:1080", &mut form.proxy_url);
+                if form.proxy_url != prev_proxy {
+                    form.proxy_error = None;
+                }
+                if let Some(err) = &form.proxy_error {
+                    ui.label(egui::RichText::new(err).size(11.0).color(p.accent_danger));
+                }
                 ui.checkbox(
                     &mut form.use_system_proxy,
                     "Use OS system proxy environment when custom proxy is empty",
                 );
-                ui.checkbox(
-                    &mut form.proxy_for_all_requests,
-                    "Route resolver & update checks through proxy as well",
-                );
-
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("Gofile Account Token (optional)").color(p.text_secondary));
-                widgets::text_field(ui, p, "optional token", &mut form.gofile_token);
 
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Per-host rules (pattern | max_conns | kbps | Auth | ProxyURL, 1 per line)",
+                        "Per-host rules (pattern | max_conns | mbps | Auth | ProxyURL, 1 per line)",
                     )
                     .size(11.0)
                     .color(p.text_secondary),
@@ -776,7 +787,7 @@ pub fn draw_options(
                     egui::TextEdit::multiline(&mut form.host_rules_text)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
-                        .hint_text("*.example.com | 4 | 2048 | Bearer xxx |"),
+                        .hint_text("*.example.com | 4 | 10 | Bearer xxx |"),
                 );
             }
             SettingsTab::QueueSchedule => {
@@ -805,13 +816,14 @@ pub fn draw_options(
                 });
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Scheduled speed limit (KB/s)")
+                        egui::RichText::new("Scheduled speed limit (Mbps)")
                             .color(p.text_secondary),
                     );
                     ui.add(
-                        egui::DragValue::new(&mut form.schedule_speed_limit_kbps)
-                            .range(0..=MAX_SPEED_LIMIT_KBPS)
-                            .speed(128.0),
+                        egui::DragValue::new(&mut form.schedule_speed_limit_mbps)
+                            .range(0.0..=MAX_SPEED_LIMIT_MBPS)
+                            .speed(0.5)
+                            .suffix(" Mbps"),
                     );
                 });
             }
@@ -875,7 +887,17 @@ pub fn draw_options(
                 buttons.primary,
                 112.0,
             ) {
-                action = OptionsAction::Save;
+                match try_validate_proxy_url(&form.proxy_url) {
+                    Ok(normalized) => {
+                        form.proxy_url = normalized.unwrap_or_default();
+                        form.proxy_error = None;
+                        action = OptionsAction::Save;
+                    }
+                    Err(err) => {
+                        form.proxy_error = Some(err);
+                        form.active_tab = SettingsTab::NetworkProxy;
+                    }
+                }
             }
             if action_button(
                 ui,
@@ -1090,7 +1112,7 @@ pub struct PropertiesForm {
     pub expected_hash: String,
     pub sha256_hash: String,
     pub priority: i32,
-    pub speed_limit_kbps: i32,
+    pub speed_limit_mbps: f64,
 }
 
 impl PropertiesForm {
@@ -1103,7 +1125,7 @@ impl PropertiesForm {
             expected_hash: it.expected_hash.clone().unwrap_or_default(),
             sha256_hash: it.sha256.clone().unwrap_or_default(),
             priority: it.priority,
-            speed_limit_kbps: it.speed_limit_kbps,
+            speed_limit_mbps: clamp_speed_limit_mbps(kbps_to_mbps(it.speed_limit_kbps)),
         }
     }
 }
@@ -1176,11 +1198,12 @@ pub fn draw_properties(
             ui.label(egui::RichText::new("Priority").size(11.5).color(p.text_secondary));
             ui.add(egui::DragValue::new(&mut form.priority).range(-10..=10));
             ui.add_space(10.0);
-            ui.label(egui::RichText::new("Max KB/s").size(11.5).color(p.text_secondary));
+            ui.label(egui::RichText::new("Max Mbps").size(11.5).color(p.text_secondary));
             ui.add(
-                egui::DragValue::new(&mut form.speed_limit_kbps)
-                    .range(0..=MAX_SPEED_LIMIT_KBPS)
-                    .speed(128.0),
+                egui::DragValue::new(&mut form.speed_limit_mbps)
+                    .range(0.0..=MAX_SPEED_LIMIT_MBPS)
+                    .speed(0.5)
+                    .suffix(" Mbps"),
             );
         });
         ui.add_space(8.0);

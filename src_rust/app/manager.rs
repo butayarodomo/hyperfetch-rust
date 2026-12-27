@@ -4,11 +4,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -55,6 +55,8 @@ struct ManagerInner {
     ask_before_capture: AtomicBool,
     host_limiters: Arc<HostSpeedLimiterRegistry>,
     item_limiters: Mutex<HashMap<String, Arc<TokenBucketLimiter>>>,
+    live_connections: Mutex<HashMap<String, Arc<AtomicUsize>>>,
+    stopped_watches: Mutex<HashMap<String, watch::Sender<bool>>>,
     post_queue_tx: Mutex<Option<mpsc::Sender<String>>>,
     gofile_api_base: Mutex<String>,
     sentinel: Arc<()>,
@@ -90,6 +92,8 @@ impl DownloadManager {
                 ask_before_capture: AtomicBool::new(ask),
                 host_limiters: Arc::new(HostSpeedLimiterRegistry::default()),
                 item_limiters: Mutex::new(HashMap::new()),
+                live_connections: Mutex::new(HashMap::new()),
+                stopped_watches: Mutex::new(HashMap::new()),
                 post_queue_tx: Mutex::new(None),
                 gofile_api_base: Mutex::new(resolvers::DEFAULT_GOFILE_API_BASE.to_string()),
                 sentinel: Arc::new(()),
@@ -119,6 +123,8 @@ impl DownloadManager {
         self.inner
             .ask_before_capture
             .store(new_cfg.ask_before_capture, Ordering::Release);
+        // Sync per-host limiters immediately so edited or deleted host rules never stay stale.
+        self.inner.host_limiters.sync_rules(&new_cfg.host_rules);
         let sched_changed = old_sched_enabled != new_cfg.schedule_enabled
             || old_sched_limit != new_cfg.schedule_speed_limit_kbps
             || new_cfg.schedule_enabled;
@@ -392,6 +398,55 @@ impl DownloadManager {
         ok
     }
 
+    /// Update an item's connection target immediately (live worker scaling when running).
+    pub fn set_item_connections(&self, id: &str, connections: i32) -> bool {
+        let clamped = connections.clamp(1, 32);
+        let ok = {
+            let mut q = self.inner.queue.lock().unwrap();
+            if let Some(item) = q.iter_mut().find(|i| i.id == id) {
+                item.max_connections = clamped;
+                true
+            } else {
+                false
+            }
+        };
+        if ok {
+            if let Some(target) = self.inner.live_connections.lock().unwrap().get(id) {
+                target.store(clamped as usize, Ordering::SeqCst);
+            }
+            self.save_queue();
+            let _ = self.inner.events_tx.send(());
+        }
+        ok
+    }
+
+    /// Wait until item `id`'s runner has fully stopped without holding any mutex across `.await`.
+    /// Returns `true` immediately if no runner is active for `id`, or `false` on timeout.
+    pub async fn wait_until_stopped(&self, id: &str, timeout: Duration) -> bool {
+        let rx = {
+            let map = self.inner.stopped_watches.lock().unwrap();
+            map.get(id).map(|tx| tx.subscribe())
+        };
+        let Some(mut rx) = rx else {
+            return true;
+        };
+        if *rx.borrow() {
+            return true;
+        }
+        tokio::time::timeout(timeout, async move {
+            loop {
+                if *rx.borrow() {
+                    return true;
+                }
+                if rx.changed().await.is_err() {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub fn set_item_expected_hash(&self, id: &str, hash: Option<&str>) -> bool {
         let ok = {
             let mut q = self.inner.queue.lock().unwrap();
@@ -425,6 +480,20 @@ impl DownloadManager {
 
     /// Jalankan satu aksi remote.
     pub fn action(&self, id: &str, action: &str) -> bool {
+        if let Some(rest) = action.strip_prefix("limit_mbps:") {
+            if let Ok(kbps) = format::parse_speed_limit_mbps_to_kbps(rest.trim()) {
+                GlobalSpeedLimiter::set_limit_kbps(kbps);
+                let cfg_snap = {
+                    let mut g = self.inner.config.lock().unwrap();
+                    g.speed_limit_kbps = kbps;
+                    g.clone()
+                };
+                self.storage.save_config(&cfg_snap);
+                let _ = self.inner.events_tx.send(());
+                return true;
+            }
+            return false;
+        }
         if let Some(rest) = action.strip_prefix("limit:") {
             if let Ok(kbps) = rest.trim().parse::<i32>() {
                 let clamped = kbps.clamp(0, 1_000_000);
@@ -519,6 +588,7 @@ impl DownloadManager {
             "version": env!("CARGO_PKG_VERSION"),
             "port": cfg.server_port,
             "speedLimitKbps": GlobalSpeedLimiter::limit_kbps(),
+            "speedLimitMbps": format::kbps_to_mbps(GlobalSpeedLimiter::limit_kbps()),
             "themeMode": cfg.theme_mode,
             "capturedExtensions": cfg.captured_extensions,
             "excludedHosts": cfg.excluded_hosts.unwrap_or_default(),
@@ -1006,6 +1076,7 @@ fn update_queue_in_memory(
     // Pertahankan suntingan user terhadap priority / speed limit per item bila belum disinkronkan runner.
     next.priority = slot.priority;
     next.speed_limit_kbps = slot.speed_limit_kbps;
+    next.max_connections = slot.max_connections;
 
     let status_changed = slot.status != next.status;
     *slot = next;
@@ -1021,19 +1092,11 @@ fn store_item(inner: &ManagerInner, storage: &StorageManager, item: &DownloadIte
 fn build_runner_options(inner: &ManagerInner, item: &DownloadItem, cfg: &AppConfig) -> RunnerOptions {
     let policy = host_rules::resolve_host_policy(&item.url, &cfg.host_rules);
     let proxy_url = policy.proxy_url.or_else(|| {
-        let cfg_proxy = cfg
-            .proxy_url
+        cfg.proxy_url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if cfg_proxy.is_some()
-            && (cfg.proxy_for_all_requests || resolvers::is_gofile_host(&item.url))
-        {
-            cfg_proxy
-        } else {
-            None
-        }
+            .map(str::to_string)
     });
 
     let item_limiter = if item.speed_limit_kbps > 0 {
@@ -1060,19 +1123,24 @@ fn build_runner_options(inner: &ManagerInner, item: &DownloadItem, cfg: &AppConf
         inner.host_limiters.limiter_for(&key, kbps)
     });
 
+    let live_target_conns = {
+        let mut map = inner.live_connections.lock().unwrap();
+        let target = map
+            .entry(item.id.clone())
+            .or_insert_with(|| Arc::new(AtomicUsize::new(item.max_connections.clamp(1, 32) as usize)))
+            .clone();
+        target.store(item.max_connections.clamp(1, 32) as usize, Ordering::SeqCst);
+        target
+    };
+
     let gofile_api_base = inner.gofile_api_base.lock().unwrap().clone();
     RunnerOptions {
         proxy_url,
         use_system_proxy: cfg.use_system_proxy,
         item_limiter,
         host_limiter,
+        live_target_conns: Some(live_target_conns),
         gofile_api_base,
-        gofile_token: cfg.gofile_token.clone(),
-        gofile_wt_salt: cfg
-            .gofile_wt_salt
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| resolvers::DEFAULT_GOFILE_WT_SALT.to_string()),
         yt_dlp_fallback: cfg.yt_dlp_fallback,
     }
 }
@@ -1090,11 +1158,17 @@ fn spawn_download(
     // Bounded progress channel (kapasitas 64) untuk mencegah pertumbuhan memori tanpa batas.
     let (tx, mut rx) = mpsc::channel::<DownloadItem>(64);
     let child_token = inner.shutdown_token.child_token();
+    let (stop_tx, _) = watch::channel(false);
     inner
         .controls
         .lock()
         .unwrap()
         .insert(id.clone(), child_token.clone());
+    inner
+        .stopped_watches
+        .lock()
+        .unwrap()
+        .insert(id.clone(), stop_tx.clone());
 
     let consumer_inner = inner.clone();
     let consumer_storage = storage.clone();
@@ -1151,9 +1225,19 @@ fn spawn_download(
         store_item(&main_inner, &storage, &final_item);
         main_inner.controls.lock().unwrap().remove(&final_item.id);
         main_inner.tasks.lock().unwrap().remove(&final_item.id);
+        main_inner.live_connections.lock().unwrap().remove(&final_item.id);
         if final_item.status == status::COMPLETED {
             main_inner.item_limiters.lock().unwrap().remove(&final_item.id);
         }
+        if let Some(stx) = main_inner
+            .stopped_watches
+            .lock()
+            .unwrap()
+            .remove(&final_item.id)
+        {
+            let _ = stx.send(true);
+        }
+        let _ = stop_tx.send(true);
         let _ = main_inner.events_tx.send(());
 
         pump_queue(&main_inner, &storage, &dir);

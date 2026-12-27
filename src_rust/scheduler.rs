@@ -38,10 +38,15 @@ impl DownloadSchedule {
     }
 
     pub fn effective_speed_limit_kbps(&self, base_limit_kbps: i32, current_hour: u8) -> i32 {
+        let manual = base_limit_kbps.max(0);
         if self.enabled && self.is_active_at_hour(current_hour) && self.speed_limit_kbps > 0 {
-            self.speed_limit_kbps
+            if manual > 0 {
+                manual.min(self.speed_limit_kbps)
+            } else {
+                self.speed_limit_kbps
+            }
         } else {
-            base_limit_kbps.max(0)
+            manual
         }
     }
 }

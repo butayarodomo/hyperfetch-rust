@@ -385,6 +385,9 @@ fn render_progress(ctx: &Context, w: u32, h: u32, textures: &mut TextureStore) -
     let mut state = UiState::new();
     state.refresh(std::slice::from_ref(&item));
     state.popup_for(&item);
+    let mut active_tab = task_window::TaskTab::Info;
+    let mut settings_form =
+        task_window::TaskSettingsForm::from_state(&AppConfig::default(), &item);
 
     let input = raw_input(w, h);
     let output = ctx.run_ui(input, |ui| {
@@ -392,7 +395,13 @@ fn render_progress(ctx: &Context, w: u32, h: u32, textures: &mut TextureStore) -
         ui.painter().rect_filled(ui.max_rect(), 0.0, p.bg_canvas);
         let inner = ui.max_rect().shrink(14.0);
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-            task_window::draw_task_window(ui, &mut state, &item);
+            let _ = task_window::draw_task_window_with_settings(
+                ui,
+                &mut state,
+                &item,
+                &mut active_tab,
+                &mut settings_form,
+            );
         });
     });
     rasterize(ctx, output, w, h, textures)

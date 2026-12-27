@@ -332,14 +332,8 @@ pub struct AppConfig {
     pub use_temp_part_file: bool,
     #[serde(rename = "ProxyUrl", default)]
     pub proxy_url: Option<String>,
-    #[serde(rename = "ProxyForAllRequests", default)]
-    pub proxy_for_all_requests: bool,
     #[serde(rename = "UseSystemProxy", default)]
     pub use_system_proxy: bool,
-    #[serde(rename = "GofileToken", default)]
-    pub gofile_token: Option<String>,
-    #[serde(rename = "GofileWtSalt", default)]
-    pub gofile_wt_salt: Option<String>,
     #[serde(rename = "HostRules", default)]
     pub host_rules: Vec<HostRule>,
     #[serde(rename = "ScheduleEnabled", default)]
@@ -411,10 +405,7 @@ impl Default for AppConfig {
             max_concurrent_downloads: 3,
             use_temp_part_file: true,
             proxy_url: None,
-            proxy_for_all_requests: false,
             use_system_proxy: false,
-            gofile_token: None,
-            gofile_wt_salt: None,
             host_rules: Vec::new(),
             schedule_enabled: false,
             schedule_start_hour: 23,
@@ -507,7 +498,6 @@ impl AppConstants {
     pub const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     pub const DEFAULT_PORT: i32 = 10014;
     pub const DEFAULT_CONNECTIONS: i32 = 8;
-    pub const SPEED_PRESETS_KBPS: [i32; 6] = [0, 512, 1024, 2048, 5120, 10240];
     pub const QUEUE_CATEGORIES: [&'static str; 9] = [
         "All Downloads",
         "Unfinished",

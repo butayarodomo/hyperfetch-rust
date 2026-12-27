@@ -488,11 +488,12 @@ pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
       <div id="hdrStats" class="stats-chip">Connecting...</div>
       <select id="selSpeed" class="pill-ctrl" onchange="onSpeedChange(this)">
         <option value="0">Speed: Unlimited</option>
-        <option value="512">Limit: 512 KB/s</option>
-        <option value="1024">Limit: 1 MB/s</option>
-        <option value="2048">Limit: 2 MB/s</option>
-        <option value="5120">Limit: 5 MB/s</option>
-        <option value="10240">Limit: 10 MB/s</option>
+        <option value="1">Limit: 1 Mbps</option>
+        <option value="5">Limit: 5 Mbps</option>
+        <option value="10">Limit: 10 Mbps</option>
+        <option value="25">Limit: 25 Mbps</option>
+        <option value="50">Limit: 50 Mbps</option>
+        <option value="100">Limit: 100 Mbps</option>
         <option value="custom">Custom...</option>
       </select>
       <button class="pill-ctrl" id="btnTheme" data-hook="themeToggle" onclick="toggleWebTheme()">Theme: Dark</button>
@@ -639,6 +640,20 @@ function fmtBytes(b) {
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
   return (i === 0 ? v : v.toFixed(2)) + ' ' + u[i];
 }
+function fmtMbps(bps) {
+  if (!Number.isFinite(bps) || bps <= 0.1) return '-';
+  const mbps = bps / 125000;
+  if (mbps < 0.01) return '<0.01 Mbps';
+  return mbps >= 100 ? mbps.toFixed(1) + ' Mbps' : mbps.toFixed(2) + ' Mbps';
+}
+function kbpsToMbps(kbps) {
+  if (!kbps || kbps <= 0) return 0;
+  return (kbps * 1024) / 125000;
+}
+function mbpsToKbps(mbps) {
+  if (!Number.isFinite(mbps) || mbps <= 0) return 0;
+  return Math.min(1000000, Math.max(1, Math.round((Math.min(8000, mbps) * 125000) / 1024)));
+}
 function catIconSvg(cat) {
   switch (cat) {
     case 'Programs': return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>';
@@ -763,7 +778,7 @@ function renderRows() {
     const err = it.Status === 'Error';
     const stClass = done ? 'done' : (verifying ? 'verifying' : (active ? 'active' : (paused ? 'paused' : (err ? 'error' : ''))));
     const stLabel = verifying ? 'Verifying...' : (it.Status || '');
-    const speedLabel = verifying ? 'Checking...' : (it.SpeedBps > 1 ? fmtBytes(it.SpeedBps) + '/s' : '--');
+    const speedLabel = verifying ? 'Checking...' : (it.SpeedBps > 1 ? fmtMbps(it.SpeedBps) : '--');
     const toggleDisabled = (verifying || done) ? 'disabled' : '';
     const toggleLabel = (it.Status === 'Downloading' || verifying) ? 'Pause' : 'Resume';
     const segs = it.Segments || [];
@@ -828,19 +843,23 @@ function renderFooter() {
     bar.innerHTML = `<div style="position:absolute;left:0;width:${pct}%;top:0;bottom:0;background:linear-gradient(90deg,var(--accent-cyan),var(--accent-purple))"></div>`;
   }
 }
-let lastSpeedLimitKbps = 0;
-function formatSpeedCapOption(kbps) {
-  if (!kbps) return 'Speed: Unlimited';
-  if (kbps >= 1024 && kbps % 1024 === 0) return `Limit: ${kbps / 1024} MB/s`;
-  if (kbps >= 1024) return `Limit: ${(kbps / 1024).toFixed(1)} MB/s`;
-  return `Limit: ${kbps} KB/s`;
+let lastSpeedLimitMbps = 0;
+function formatMbpsVal(mbps) {
+  if (!mbps || mbps <= 0) return '0';
+  if (Math.abs(mbps - Math.round(mbps)) < 0.05) return String(Math.round(mbps));
+  return Number(mbps.toFixed(2)).toString();
 }
-function syncSpeedSelect(sel, kbps) {
+function formatSpeedCapOption(mbps) {
+  if (!mbps || mbps <= 0) return 'Speed: Unlimited';
+  return `Limit: ${formatMbpsVal(mbps)} Mbps`;
+}
+function syncSpeedSelect(sel, mbps) {
   if (!sel) return;
-  const presets = new Set(['0', '512', '1024', '2048', '5120', '10240']);
-  const valStr = String(kbps);
+  const presets = [0, 1, 5, 10, 25, 50, 100];
+  const matched = presets.find(p => Math.abs(p - mbps) < 0.05);
   let customOpt = document.getElementById('optCustomSpeed');
-  if (kbps > 0 && !presets.has(valStr)) {
+  if (mbps > 0 && matched === undefined) {
+    const valStr = formatMbpsVal(mbps);
     if (!customOpt) {
       customOpt = document.createElement('option');
       customOpt.id = 'optCustomSpeed';
@@ -848,33 +867,37 @@ function syncSpeedSelect(sel, kbps) {
       sel.insertBefore(customOpt, customChoice);
     }
     customOpt.value = valStr;
-    customOpt.textContent = formatSpeedCapOption(kbps);
-  } else if (customOpt) {
-    customOpt.remove();
+    customOpt.textContent = formatSpeedCapOption(mbps);
+    sel.value = valStr;
+  } else {
+    if (customOpt) customOpt.remove();
+    sel.value = String(matched !== undefined ? matched : 0);
   }
-  sel.value = valStr;
 }
 async function onSpeedChange(sel) {
   if (sel.value === 'custom') {
-    const cur = lastSpeedLimitKbps > 0 ? String(lastSpeedLimitKbps) : '';
-    const raw = window.prompt('Enter custom speed limit in KB/s (0 = Unlimited, 1024 = 1 MB/s):', cur);
+    const cur = lastSpeedLimitMbps > 0 ? formatMbpsVal(lastSpeedLimitMbps) : '';
+    const raw = window.prompt('Enter custom speed limit in Mbps (0 = Unlimited, e.g. 10 or 2.5):', cur);
     if (raw === null) {
-      syncSpeedSelect(sel, lastSpeedLimitKbps);
+      syncSpeedSelect(sel, lastSpeedLimitMbps);
       return;
     }
-    const parsed = Math.round(Number(raw.trim().replace(',', '.')));
+    const parsed = Number(raw.trim().replace(',', '.'));
     if (!Number.isFinite(parsed) || parsed < 0) {
-      syncSpeedSelect(sel, lastSpeedLimitKbps);
+      syncSpeedSelect(sel, lastSpeedLimitMbps);
       return;
     }
-    const clamped = Math.min(1000000, Math.max(0, parsed));
-    lastSpeedLimitKbps = clamped;
-    syncSpeedSelect(sel, clamped);
-    await sendAct('global', 'limit:' + clamped);
+    const mbps = parsed === 0 ? 0 : Math.min(8000, parsed);
+    const kbps = mbpsToKbps(mbps);
+    lastSpeedLimitMbps = kbps > 0 ? kbpsToMbps(kbps) : 0;
+    syncSpeedSelect(sel, lastSpeedLimitMbps);
+    await sendAct('global', 'limit:' + kbps);
     return;
   }
-  lastSpeedLimitKbps = Number(sel.value) || 0;
-  await sendAct('global', 'limit:' + sel.value);
+  const mbps = Number(sel.value) || 0;
+  const kbps = mbpsToKbps(mbps);
+  lastSpeedLimitMbps = mbps;
+  await sendAct('global', 'limit:' + kbps);
 }
 let sseSource = null;
 let sseConnected = false;
@@ -884,10 +907,12 @@ function applySnapshot(d) {
   document.documentElement.setAttribute('data-theme', currentTheme === 'Light' ? 'light' : 'dark');
   document.getElementById('btnTheme').textContent = 'Theme: ' + (currentTheme === 'Light' ? 'White' : 'Dark');
   const selSpeed = document.getElementById('selSpeed');
-  if (typeof d.speedLimitKbps === 'number') {
-    lastSpeedLimitKbps = d.speedLimitKbps;
+  if (typeof d.speedLimitMbps === 'number' || typeof d.speedLimitKbps === 'number') {
+    lastSpeedLimitMbps = typeof d.speedLimitMbps === 'number'
+      ? d.speedLimitMbps
+      : kbpsToMbps(d.speedLimitKbps);
     if (selSpeed && document.activeElement !== selSpeed) {
-      syncSpeedSelect(selSpeed, d.speedLimitKbps);
+      syncSpeedSelect(selSpeed, lastSpeedLimitMbps);
     }
   }
   const list = d.downloads || [];
@@ -901,7 +926,7 @@ function applySnapshot(d) {
     document.getElementById('bridgeAddr').textContent = sseConnected ? 'Live SSE 127.0.0.1' : 'Bridge 127.0.0.1';
   }
   if (d.version) document.getElementById('appVersion').textContent = `Version v${d.version}`;
-  document.getElementById('footerSummary').textContent = `≣ ${list.length}   ↓ ${totalSpeed > 1 ? fmtBytes(totalSpeed) + '/s' : '0.00 MB/s'}`;
+  document.getElementById('footerSummary').textContent = `≣ ${list.length}   ↓ ${totalSpeed > 1 ? fmtMbps(totalSpeed) : '0.00 Mbps'}`;
   renderSidebar();
   renderRows();
   renderFooter();

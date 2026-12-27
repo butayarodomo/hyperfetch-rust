@@ -34,7 +34,7 @@ use crate::engine::plan;
 use crate::engine::probe::{self, ProbeResult};
 use crate::format;
 use crate::integrity::{DiskGuard, Durability, FileHasher, HashAlgorithmKind, HashExpectation, ServerDigest};
-use crate::limiter::{Cancelled, GlobalSpeedLimiter, TokenBucketLimiter};
+use crate::limiter::{any_limiter_active, throttle_some_combined_watch, Cancelled, TokenBucketLimiter};
 use crate::models::{status, DownloadItem, SegmentState};
 use crate::pe;
 use crate::resolvers::{self, ResolveContext, ResolverRegistry};
@@ -43,14 +43,12 @@ use crate::streaming;
 
 /// Percobaan maksimum satu body single-stream (paritas C# `maxAttempts = 6`).
 const MAX_ATTEMPTS: u32 = 6;
-/// Buffer baca per blok dekode/single-stream saat throttle aktif (16 KB).
-const THROTTLE_SLICE_BYTES: usize = 16 * 1024;
 /// Selang minimum antar update ke `tx` untuk jalur single-stream/dekode, ms.
 const UPDATE_INTERVAL_MS: u128 = 300;
 /// Selang monitor progres segmented (`run_segmented`), ms.
 const MONITOR_INTERVAL_MS: u64 = 250;
 /// Lebar jendela geser pengukuran kecepatan (detik) agar laju tidak anjlok tajam oleh jeda sesaat.
-const SPEED_WINDOW: Duration = Duration::from_millis(2500);
+const SPEED_WINDOW: Duration = Duration::from_millis(2000);
 /// Percobaan probe (paritas C# `maxProbeAttempts = 3`).
 const PROBE_ATTEMPTS: u32 = 3;
 /// Percobaan maksimum satu range segmen melampaui percobaan pertama (paritas C#
@@ -105,6 +103,8 @@ struct SpeedSampler {
     window: Duration,
     samples: VecDeque<(Instant, u64)>,
     smoothed_bps: f64,
+    last_byte_at: Option<Instant>,
+    last_bytes: u64,
 }
 
 impl SpeedSampler {
@@ -113,13 +113,22 @@ impl SpeedSampler {
             window,
             samples: VecDeque::with_capacity(16),
             smoothed_bps: initial_bps.max(0.0),
+            last_byte_at: None,
+            last_bytes: 0,
         }
     }
 
     fn record(&mut self, cumulative_bytes: u64, now: Instant) -> f64 {
         if self.samples.is_empty() {
             self.samples.push_back((now, cumulative_bytes));
+            self.last_bytes = cumulative_bytes;
+            self.last_byte_at = Some(now);
             return self.smoothed_bps.max(0.0);
+        }
+        let prev_sample = *self.samples.back().unwrap();
+        if cumulative_bytes > self.last_bytes {
+            self.last_bytes = cumulative_bytes;
+            self.last_byte_at = Some(now);
         }
         if let Some(last) = self.samples.back_mut() {
             if now.saturating_duration_since(last.0) < Duration::from_millis(80) {
@@ -149,8 +158,35 @@ impl SpeedSampler {
         }
         let delta = latest_bytes.saturating_sub(oldest_bytes) as f64;
         let window_rate = (delta / dt.max(0.15)).max(0.0);
+
+        let idle_for = self
+            .last_byte_at
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or(Duration::ZERO);
+        if idle_for >= Duration::from_millis(1500) {
+            self.smoothed_bps = 0.0;
+            return 0.0;
+        }
+
+        let inst_dt = now.saturating_duration_since(prev_sample.0).as_secs_f64();
+        let inst_rate = if inst_dt >= 0.08 {
+            Some(cumulative_bytes.saturating_sub(prev_sample.1) as f64 / inst_dt)
+        } else {
+            None
+        };
+
+        // Keep brief TCP pauses (< 450 ms) smooth via window_rate; respond quickly when
+        // throughput truly drops (sustained stall >= 450 ms or sharp interval slowdown).
         let blended = if self.smoothed_bps <= 0.0 {
             window_rate
+        } else if let Some(inst) = inst_rate {
+            if idle_for >= Duration::from_millis(450) {
+                self.smoothed_bps * 0.35 + inst * 0.65
+            } else if inst > 0.0 && inst < self.smoothed_bps * 0.5 && window_rate < self.smoothed_bps * 0.8 {
+                self.smoothed_bps * 0.35 + inst * 0.65
+            } else {
+                self.smoothed_bps * 0.45 + window_rate * 0.55
+            }
         } else {
             self.smoothed_bps * 0.45 + window_rate * 0.55
         };
@@ -407,9 +443,8 @@ pub struct RunnerOptions {
     pub use_system_proxy: bool,
     pub item_limiter: Option<Arc<TokenBucketLimiter>>,
     pub host_limiter: Option<Arc<TokenBucketLimiter>>,
+    pub live_target_conns: Option<Arc<AtomicUsize>>,
     pub gofile_api_base: String,
-    pub gofile_token: Option<String>,
-    pub gofile_wt_salt: String,
     pub yt_dlp_fallback: bool,
 }
 
@@ -420,9 +455,8 @@ impl Default for RunnerOptions {
             use_system_proxy: false,
             item_limiter: None,
             host_limiter: None,
+            live_target_conns: None,
             gofile_api_base: resolvers::DEFAULT_GOFILE_API_BASE.to_string(),
-            gofile_token: None,
-            gofile_wt_salt: resolvers::DEFAULT_GOFILE_WT_SALT.to_string(),
             yt_dlp_fallback: false,
         }
     }
@@ -455,9 +489,16 @@ struct Limiters {
 
 impl Limiters {
     fn any_active(&self) -> bool {
-        GlobalSpeedLimiter::limit_kbps() > 0
-            || self.item.as_ref().is_some_and(|l| l.limit_kbps() > 0)
-            || self.host.as_ref().is_some_and(|l| l.limit_kbps() > 0)
+        any_limiter_active(self.item.as_deref(), self.host.as_deref())
+    }
+
+    async fn throttle_some_watch(
+        &self,
+        requested: usize,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<crate::limiter::CombinedReservation, Cancelled> {
+        throttle_some_combined_watch(requested, self.item.as_deref(), self.host.as_deref(), cancel)
+            .await
     }
 
     async fn throttle_watch(
@@ -465,12 +506,13 @@ impl Limiters {
         bytes: usize,
         cancel: &watch::Receiver<bool>,
     ) -> Result<(), Cancelled> {
-        GlobalSpeedLimiter::throttle(bytes, cancel).await?;
-        if let Some(lim) = &self.item {
-            lim.throttle_watch(bytes, cancel).await?;
-        }
-        if let Some(lim) = &self.host {
-            lim.throttle_watch(bytes, cancel).await?;
+        let mut remaining = bytes;
+        while remaining > 0 {
+            let res = self.throttle_some_watch(remaining, cancel).await?;
+            if res.bytes == 0 {
+                break;
+            }
+            remaining -= res.bytes;
         }
         Ok(())
     }
@@ -603,8 +645,6 @@ impl DownloadRunner {
         }
         let mut ctx = ResolveContext::new(client.clone(), self.dir.clone());
         ctx.gofile_api_base = self.opts.gofile_api_base.clone();
-        ctx.gofile_token = self.opts.gofile_token.clone();
-        ctx.gofile_wt_salt = self.opts.gofile_wt_salt.clone();
         ctx.cancel = cancel.clone();
 
         let Ok(resolved) = ResolverRegistry::default_registry().resolve(&share_url, &ctx).await else {
@@ -683,8 +723,6 @@ impl DownloadRunner {
             let original = self.item.url.clone();
             let mut ctx = ResolveContext::new(client.clone(), self.dir.clone());
             ctx.gofile_api_base = self.opts.gofile_api_base.clone();
-            ctx.gofile_token = self.opts.gofile_token.clone();
-            ctx.gofile_wt_salt = self.opts.gofile_wt_salt.clone();
             ctx.cancel = cancel_token.clone();
             match registry.resolve(&original, &ctx).await {
                 Ok(res) if !res.files.is_empty() => {
@@ -902,7 +940,7 @@ impl DownloadRunner {
             let mut geo_task = maybe_spawn_geo(client, &self.item, probe_result.location_resolved);
             let run_started = Instant::now();
 
-            let outcome = match run_segmented(client, &mut self.item, cancel, &self.tx, limiters).await {
+            let outcome = match run_segmented(client, &mut self.item, cancel, &self.tx, limiters, self.opts.live_target_conns.clone()).await {
                 SegmentedOutcome::RangeViolation => {
                     restart_as_single_stream(&mut self.item, storage);
                     send_update(&self.tx, &self.item);
@@ -1430,28 +1468,40 @@ async fn one_attempt(
         if chunk.is_empty() {
             continue;
         }
-        let limit_active = limiters.any_active();
-        let step_size = if limit_active {
-            THROTTLE_SLICE_BYTES
-        } else {
-            chunk.len()
-        };
         let mut off = 0usize;
         while off < chunk.len() {
-            let end = (off + step_size).min(chunk.len());
-            let block = &chunk[off..end];
-            if limit_active {
-                if let Err(Cancelled) = limiters.throttle_watch(block.len(), cancel).await {
-                    let mut commit_fn = |committed: i64| {
-                        if let Some(seg) = item.segments.first_mut() {
-                            seg.current_byte = committed;
+            let remaining = chunk.len() - off;
+            let take = if limiters.any_active() {
+                match limiters.throttle_some_watch(remaining, cancel).await {
+                    Ok(res) => {
+                        let used = res.bytes.min(remaining);
+                        if used < res.bytes {
+                            res.refund_bytes(
+                                res.bytes - used,
+                                limiters.item.as_deref(),
+                                limiters.host.as_deref(),
+                            );
                         }
-                        item.downloaded_bytes = committed;
-                    };
-                    let _ = writer.finish(&mut commit_fn).await;
-                    return Attempt::Cancelled;
+                        used
+                    }
+                    Err(Cancelled) => {
+                        let mut commit_fn = |committed: i64| {
+                            if let Some(seg) = item.segments.first_mut() {
+                                seg.current_byte = committed;
+                            }
+                            item.downloaded_bytes = committed;
+                        };
+                        let _ = writer.finish(&mut commit_fn).await;
+                        return Attempt::Cancelled;
+                    }
                 }
+            } else {
+                remaining
+            };
+            if take == 0 {
+                break;
             }
+            let block = &chunk[off..off + take];
             writer.push(block);
             received_total += block.len() as u64;
             {
@@ -1470,7 +1520,7 @@ async fn one_attempt(
                 speed_timer = Instant::now();
                 send_update(tx, item);
             }
-            off = end;
+            off += take;
         }
     }
 
@@ -2588,6 +2638,9 @@ struct SegmentedShared {
     stop: watch::Sender<bool>,
     active_workers: AtomicUsize,
     effective: AtomicUsize,
+    live_target_conns: Arc<AtomicUsize>,
+    rate_limit_cap: AtomicUsize,
+    scaling_down: AtomicUsize,
     rate_limit_hits: AtomicUsize,
     stall_handbacks: AtomicUsize,
     last_progress_ms: AtomicU64,
@@ -2613,6 +2666,39 @@ impl SegmentedShared {
     fn within_recovery_window(&self) -> bool {
         self.run_started.elapsed() < HAND_BACK_TIME_LIMIT
             || self.since_last_progress() < HAND_BACK_STALL_LIMIT
+    }
+
+    fn desired_effective(&self) -> usize {
+        let user = self.live_target_conns.load(Ordering::SeqCst).clamp(1, 32);
+        let cap = self.rate_limit_cap.load(Ordering::SeqCst).clamp(1, 32);
+        user.min(cap)
+    }
+
+    fn refresh_effective(&self) -> usize {
+        let target = self.desired_effective();
+        self.effective.store(target, Ordering::SeqCst);
+        target
+    }
+
+    fn try_claim_scale_down_slot(&self) -> bool {
+        loop {
+            let cur = self.active_workers.load(Ordering::SeqCst);
+            let target = self.effective.load(Ordering::SeqCst);
+            if cur <= target {
+                return false;
+            }
+            let leaving = self.scaling_down.load(Ordering::SeqCst);
+            if cur.saturating_sub(leaving) <= target {
+                return false;
+            }
+            if self
+                .scaling_down
+                .compare_exchange(leaving, leaving + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+        }
     }
 }
 
@@ -2763,8 +2849,11 @@ async fn run_segmented(
     cancel: &watch::Receiver<bool>,
     tx: &ProgressTx,
     limiters: &Limiters,
+    live_target_conns: Option<Arc<AtomicUsize>>,
 ) -> SegmentedOutcome {
     let effective = effective_connections(item.max_connections);
+    let live_target_conns =
+        live_target_conns.unwrap_or_else(|| Arc::new(AtomicUsize::new(effective)));
     let (stop_tx, stop_rx) = watch::channel(false);
     let taken_segments = std::mem::take(&mut item.segments);
     let now = Instant::now();
@@ -2782,6 +2871,9 @@ async fn run_segmented(
         stop: stop_tx.clone(),
         active_workers: AtomicUsize::new(0),
         effective: AtomicUsize::new(effective),
+        live_target_conns,
+        rate_limit_cap: AtomicUsize::new(32),
+        scaling_down: AtomicUsize::new(0),
         rate_limit_hits: AtomicUsize::new(0),
         stall_handbacks: AtomicUsize::new(0),
         last_progress_ms: AtomicU64::new(0),
@@ -2930,9 +3022,34 @@ async fn run_segmented(
         if set.is_empty() {
             break;
         }
-        while let Some(joined) = set.join_next().await {
-            if let Ok(Err(msg)) = joined {
-                record_failure(&shared, &msg);
+        let mut scale_tick = tokio::time::interval(Duration::from_millis(200));
+        scale_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !set.is_empty() {
+            tokio::select! {
+                joined = set.join_next() => {
+                    if let Some(Ok(Err(msg))) = joined {
+                        record_failure(&shared, &msg);
+                    }
+                }
+                _ = scale_tick.tick() => {
+                    if *stop_rx.borrow() || shared.range_not_honored.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let target = shared.refresh_effective();
+                    while shared.active_workers.load(Ordering::SeqCst) < target && !*stop_rx.borrow() {
+                        let Some(idx) = steal_next_segment(&shared) else {
+                            break;
+                        };
+                        spawn_worker(
+                            &mut set,
+                            client.clone(),
+                            view.clone(),
+                            shared.clone(),
+                            idx,
+                            stop_rx.clone(),
+                        );
+                    }
+                }
             }
         }
 
@@ -2965,7 +3082,7 @@ async fn run_segmented(
             break;
         }
 
-        let cur_effective = shared.effective.load(Ordering::SeqCst);
+        let cur_effective = shared.refresh_effective();
         let pending = {
             let p = shared.plan.lock().unwrap();
             plan::collect_pending(&p.segments)
@@ -3045,6 +3162,20 @@ async fn run_segmented(
 
 /// Daftarkan worker baru untuk `seg_idx`: naikkan penghitung slot sebelum task berjalan
 /// supaya supervisor melihat jumlah worker secara sinkron.
+struct WorkerSlotGuard {
+    shared: Arc<SegmentedShared>,
+    yielded: bool,
+}
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        self.shared.active_workers.fetch_sub(1, Ordering::SeqCst);
+        if self.yielded {
+            self.shared.scaling_down.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 fn spawn_worker(
     set: &mut JoinSet<Result<(), String>>,
     client: Client,
@@ -3056,35 +3187,42 @@ fn spawn_worker(
     shared.active_workers.fetch_add(1, Ordering::SeqCst);
     let task_shared = shared.clone();
     set.spawn(async move {
-        let out = worker_loop(&client, &view, &task_shared, seg_idx, &stop).await;
-        task_shared.active_workers.fetch_sub(1, Ordering::SeqCst);
-        out
+        let mut guard = WorkerSlotGuard {
+            shared: task_shared.clone(),
+            yielded: false,
+        };
+        worker_loop(&client, &view, &task_shared, seg_idx, &stop, &mut guard).await
     });
 }
 
 /// Kerja satu worker: kerjakan segmen yang diberikan, lalu curi separuh kanan segmen
-/// tersisa terbesar (`steal_next_segment`). Berhenti saat slot-nya hilang (adaptive halving).
+/// tersisa terbesar (`steal_next_segment`). Berhenti saat slot-nya hilang (adaptive halving
+/// atau live scale-down).
 async fn worker_loop(
     client: &Client,
     view: &ItemView,
     shared: &Arc<SegmentedShared>,
     seg_idx: usize,
     stop: &watch::Receiver<bool>,
+    guard: &mut WorkerSlotGuard,
 ) -> Result<(), String> {
-    let mut result = download_segment(client, view, shared, seg_idx, stop).await;
+    let mut result = download_segment(client, view, shared, seg_idx, stop, &mut guard.yielded).await;
     loop {
-        if result.is_err() || *stop.borrow() || shared.range_not_honored.load(Ordering::SeqCst) {
+        if guard.yielded
+            || result.is_err()
+            || *stop.borrow()
+            || shared.range_not_honored.load(Ordering::SeqCst)
+        {
             return result;
         }
-        // Host yang membatasi laju sudah membuat engine memotong jumlah koneksi: worker ini
-        // menutup slotnya alih-alih mencuri lebih banyak pekerjaan.
-        if shared.active_workers.load(Ordering::SeqCst) > shared.effective.load(Ordering::SeqCst) {
+        if shared.try_claim_scale_down_slot() {
+            guard.yielded = true;
             return result;
         }
         let Some(new_idx) = steal_next_segment(shared) else {
             return result;
         };
-        result = download_segment(client, view, shared, new_idx, stop).await;
+        result = download_segment(client, view, shared, new_idx, stop, &mut guard.yielded).await;
     }
 }
 
@@ -3097,6 +3235,7 @@ async fn download_segment(
     shared: &Arc<SegmentedShared>,
     seg_idx: usize,
     stop: &watch::Receiver<bool>,
+    yielded_slot: &mut bool,
 ) -> Result<(), String> {
     let mut retries: u32 = 0;
     let mut consecutive_sheds: u32 = 0;
@@ -3134,6 +3273,7 @@ async fn download_segment(
             end_pos,
             stop,
             allow_shed,
+            yielded_slot,
         )
         .await
         {
@@ -3141,7 +3281,9 @@ async fn download_segment(
                 consecutive_sheds = 0;
             }
             SegAttempt::Cancelled => {
-                mark_paused(shared, seg_idx);
+                if *stop.borrow() {
+                    mark_paused(shared, seg_idx);
+                }
                 return Ok(());
             }
             SegAttempt::SlowReconnect(_reason) => {
@@ -3297,6 +3439,7 @@ fn reset_segment_claim(shared: &Arc<SegmentedShared>, seg_idx: usize) {
 
 /// Satu percobaan request range + validasi + tulis body lewat [`BufferedFileWriter`].
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn attempt_segment(
     client: &Client,
     view: &ItemView,
@@ -3306,6 +3449,7 @@ async fn attempt_segment(
     end_pos: i64,
     stop: &watch::Receiver<bool>,
     allow_shed: bool,
+    yielded_slot: &mut bool,
 ) -> SegAttempt {
     let mut rb = client.get(view.url.clone());
     for (k, v) in &view.headers {
@@ -3454,15 +3598,21 @@ async fn attempt_segment(
             continue;
         }
 
-        let limit_active = view.limiters.any_active();
-        let slice_len = if limit_active {
-            THROTTLE_SLICE_BYTES
-        } else {
-            chunk.len()
-        };
         let mut off = 0usize;
         while off < chunk.len() {
-            let want = (off + slice_len).min(chunk.len()) - off;
+            if shared.try_claim_scale_down_slot() {
+                *yielded_slot = true;
+                let mut commit = |c| commit_segment_offset(shared, seg_idx, c);
+                let _ = writer.finish(&mut commit).await;
+                reset_segment_claim(shared, seg_idx);
+                let mut p = shared.plan.lock().unwrap();
+                if p.segments[seg_idx].current_byte <= p.segments[seg_idx].end_byte {
+                    p.segments[seg_idx].status = status::WAITING.into();
+                    p.segments[seg_idx].speed_bps = 0.0;
+                }
+                return SegAttempt::Cancelled;
+            }
+            let want = chunk.len() - off;
             let allowed_rem = {
                 let p = shared.plan.lock().unwrap();
                 let seg = &p.segments[seg_idx];
@@ -3472,25 +3622,41 @@ async fn attempt_segment(
             if take == 0 {
                 break 'stream;
             }
-            if limit_active {
-                if let Err(Cancelled) = view.limiters.throttle_watch(take, stop).await {
-                    let mut commit = |c| commit_segment_offset(shared, seg_idx, c);
-                    let _ = writer.finish(&mut commit).await;
-                    reset_segment_claim(shared, seg_idx);
-                    return SegAttempt::Cancelled;
+            let limit_active = view.limiters.any_active();
+            let reservation = if limit_active {
+                match view.limiters.throttle_some_watch(take, stop).await {
+                    Ok(res) => Some(res),
+                    Err(Cancelled) => {
+                        let mut commit = |c| commit_segment_offset(shared, seg_idx, c);
+                        let _ = writer.finish(&mut commit).await;
+                        reset_segment_claim(shared, seg_idx);
+                        return SegAttempt::Cancelled;
+                    }
                 }
-            }
+            } else {
+                None
+            };
+            let granted = reservation.map(|r| r.bytes.min(take)).unwrap_or(take);
             let actual_take = {
                 let mut p = shared.plan.lock().unwrap();
                 let seg = &p.segments[seg_idx];
                 let claim_cur = p.claims[seg_idx].max(writer.next_offset());
                 let max_now = (seg.end_byte - claim_cur + 1).max(0) as usize;
-                let n = take.min(max_now);
+                let n = granted.min(max_now);
                 if n > 0 {
                     p.claims[seg_idx] = claim_cur + n as i64;
                 }
                 n
             };
+            if let Some(res) = reservation {
+                if actual_take < res.bytes {
+                    res.refund_bytes(
+                        res.bytes - actual_take,
+                        view.limiters.item.as_deref(),
+                        view.limiters.host.as_deref(),
+                    );
+                }
+            }
             if actual_take == 0 {
                 break 'stream;
             }
@@ -3617,6 +3783,7 @@ fn note_rate_limit(shared: &Arc<SegmentedShared>) {
     if next >= current {
         return;
     }
+    shared.rate_limit_cap.store(next, Ordering::SeqCst);
     shared.effective.store(next, Ordering::SeqCst);
 }
 

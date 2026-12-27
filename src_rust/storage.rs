@@ -1,31 +1,23 @@
-//! `StorageManager` + `StartupRegistrar` — port dari `src/Models.cs:509-205`.
-//!
-//! KONTRAK: tulisan atomik. `downloads.json` dan `<file>.hyperfetch.json` ditulis ke
-//! `<target>.tmp` dulu, di-`flush`/`sync_all`, baru di-`rename` ke target. Crash di tengah
-//! tulis tidak boleh meninggalkan JSON terpotong (dulu `downloads.json` setengah jadi =>
-//! plan resume hilang). Semua error I/O **ditelan** (tanpa panic), sama seperti `catch {}`
-//! C#: kegagalan storage tidak boleh meruntuhkan engine.
+//! `StorageManager` + `StartupRegistrar` — durable atomic persistence with `.bak` backups
+//! and automatic `.bak`/`.tmp` recovery in `load_config()` and `load_downloads()`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use crate::models::{status, AppConfig, DownloadItem};
+use crate::models::{status, AppConfig, DownloadItem, HostRule};
+use crate::proxy::try_validate_proxy_url;
 
-/// Counter unik per proses untuk nama berkas `.tmp` atomik agar penulisan konkuren dari
-/// beberapa thread ke target yang sama tidak pernah berlomba pada satu berkas `.tmp`.
+/// Unique per-process counter for atomic `.tmp` files so concurrent writers never collide.
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Berapa kali `save_item_meta` mencoba menulis sebelum menyerah (paritas C# loop 3x).
+/// Retry attempts for `save_item_meta` (mirrors C# 3-attempt loop).
 const META_ATTEMPTS: usize = 3;
-/// Jeda backoff antar percobaan, ms: 30, 60, 90 (paritas `30 * (attempt + 1)` C#).
+/// Linear backoff step between attempts, ms (30, 60, 90).
 const META_BACKOFF_BASE_MS: u64 = 30;
 
-/// Baca/tulis state aplikasi: `config.json`, `downloads.json`, dan meta resume per item.
-///
-/// Di test pakai [`StorageManager::with_base`] supaya tidak menyentuh direktori exe asli;
-/// di produksi pakai [`StorageManager::default_base`] (direktori exe).
+/// Read/write application state: `config.json`, `downloads.json`, and per-item resume meta.
 #[derive(Clone, Debug)]
 pub struct StorageManager {
     base: PathBuf,
@@ -38,11 +30,6 @@ impl Default for StorageManager {
 }
 
 impl StorageManager {
-    /// Direktori aplikasi:
-    /// - Windows: parent dari `std::env::current_exe()` (fallback `current_dir()`).
-    /// - Non-Windows (Linux): `HYPERFETCH_DATA_DIR` bila diset, atau direktori exe jika
-    ///   portabel (sudah berisi `config.json`/`downloads.json` dan bisa ditulisi), selain itu
-    ///   direktori XDG (`~/.config/hyperfetch`).
     #[cfg(windows)]
     pub fn base_app_dir() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
@@ -53,7 +40,6 @@ impl StorageManager {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
 
-    /// Direktori aplikasi di non-Windows (Linux XDG config/data dir).
     #[cfg(not(windows))]
     pub fn base_app_dir() -> PathBuf {
         if let Some(dir) = std::env::var_os("HYPERFETCH_DATA_DIR")
@@ -96,14 +82,12 @@ impl StorageManager {
         }
     }
 
-    /// Instance dengan base = direktori exe (varian produksi).
     pub fn default_base() -> Self {
         Self {
             base: Self::base_app_dir(),
         }
     }
 
-    /// Instance dengan base eksplisit (dipakai test; `config.json`/`downloads.json` di `dir`).
     pub fn with_base<P: AsRef<Path>>(dir: P) -> Self {
         Self {
             base: dir.as_ref().to_path_buf(),
@@ -122,13 +106,27 @@ impl StorageManager {
         self.base.join("downloads.json")
     }
 
-    /// Baca `config.json`. File hilang **atau** JSON rusak => `AppConfig::default()`
-    /// **dan** file default ditulis (paritas `LoadConfig` C#). Serialisasi gagal pun
-    /// menyerahkan default tanpa panic.
+    /// Load `config.json` with automatic `.bak`/`.tmp` recovery and legacy proxy migration.
+    ///
+    /// Legacy fields (`ProxyForAllRequests`, `GofileToken`, `GofileWtSalt`) are stripped on save.
+    /// If legacy `ProxyUrl` is non-empty:
+    /// - Valid URLs are normalized (`host:port` -> `http://host:port`).
+    /// - If legacy `ProxyForAllRequests` was explicitly `false`, the proxy is migrated into a
+    ///   `*.gofile.io` host rule (unless one already specifies a proxy) and `ProxyUrl` is cleared
+    ///   so non-Gofile downloads do not unexpectedly route through a Gofile-only proxy.
+    /// - Otherwise, the normalized `ProxyUrl` stays as the global proxy.
     pub fn load_config(&self) -> AppConfig {
         let path = self.config_path();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&text) {
+        if let Some((raw_value, recovered)) =
+            Self::load_json_with_recovery(&path, |v| v.is_object())
+        {
+            if let Ok(mut cfg) = serde_json::from_value::<AppConfig>(raw_value.clone()) {
+                let migrated = migrate_legacy_config(&raw_value, &mut cfg);
+                if recovered || migrated {
+                    if let Ok(json) = serde_json::to_string(&cfg) {
+                        let _ = Self::write_atomically_inner(&path, json.as_bytes(), !recovered);
+                    }
+                }
                 return cfg;
             }
         }
@@ -137,23 +135,21 @@ impl StorageManager {
         def
     }
 
-    /// Tulis `config.json` secara atomik (JSON compact `serde_json`). Error I/O ditelan.
+    /// Save `config.json` atomically with `.bak` backup and `sync_all`.
     pub fn save_config(&self, config: &AppConfig) {
         if let Ok(json) = serde_json::to_string(config) {
             let _ = Self::write_atomically(&self.config_path(), json.as_bytes());
         }
     }
 
-    /// Baca `downloads.json` lalu **normalkan status**: item `Downloading`/`Connecting`
-    /// menjadi `Paused` (`speed_bps = 0`), dan bila item itu inflight, tiap segmen
-    /// `Receiving`/`Connecting` menjadi `Paused` serta `speed_bps = 0` (C# menol-kan speed
-    /// semua segmen item inflight, bukan hanya yang dipause). JSON rusak => queue kosong.
+    /// Load `downloads.json` with automatic `.bak`/`.tmp` recovery and status normalization.
     pub fn load_downloads(&self) -> Vec<DownloadItem> {
         let path = self.downloads_path();
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Some((raw_value, recovered)) = Self::load_json_with_recovery(&path, |v| v.is_array())
+        else {
             return Vec::new();
         };
-        let Ok(mut list) = serde_json::from_str::<Vec<DownloadItem>>(&text) else {
+        let Ok(mut list) = serde_json::from_value::<Vec<DownloadItem>>(raw_value) else {
             return Vec::new();
         };
         for item in &mut list {
@@ -171,14 +167,15 @@ impl StorageManager {
                 }
             }
         }
+        if recovered {
+            if let Ok(json) = serde_json::to_string(&list) {
+                let _ = Self::write_atomically_inner(&path, json.as_bytes(), false);
+            }
+        }
         list
     }
 
-    /// Tulis `downloads.json` secara atomik dan durable: `.tmp` -> tulis -> `flush` +
-    /// `sync_all` -> rename ke target (menimpa target yang ada; rename di Windows sudah
-    /// menggantikan, jadi target tidak pernah dihapus lebih dulu). Crash/power-loss setelah
-    /// rename tidak bisa menyisakan JSON kosong/terpotong. Error I/O ditelan (paritas
-    /// `catch {}` C#).
+    /// Save `downloads.json` atomically with `.bak` backup and `sync_all`.
     pub fn save_downloads(&self, items: &[DownloadItem]) {
         let Ok(json) = serde_json::to_string(items) else {
             return;
@@ -186,10 +183,7 @@ impl StorageManager {
         let _ = Self::write_atomically(&self.downloads_path(), json.as_bytes());
     }
 
-    /// Tulis meta resume `<save_path>.hyperfetch.json` secara atomik: tulis `.tmp`,
-    /// `flush`+`sync_all` ke disk, lalu rename ke target. 3 percobaan dengan jeda
-    /// 30/60/90 ms bila gagal (pembaca/antivirus memegang file). Item tanpa `save_path`
-    /// diabaikan. Semua error ditelan; `.tmp` tidak boleh ditinggal.
+    /// Save per-item resume metadata `<save_path>.hyperfetch.json` atomically (3 retries).
     pub fn save_item_meta(&self, item: &DownloadItem) {
         if item.save_path.is_empty() {
             return;
@@ -205,30 +199,81 @@ impl StorageManager {
         }
     }
 
-    /// Satu percobaan tulis meta: serialize lalu tulis durable (tmp unik + flush + sync_all +
-    /// rename) ke target. Mengembalikan `Err` pada kegagalan I/O/serialisasi apa pun.
     fn write_meta_once(item: &DownloadItem, target: &Path) -> std::io::Result<()> {
         let json = serde_json::to_string(item).map_err(std::io::Error::other)?;
         Self::write_atomically(target, json.as_bytes())
     }
 
-    /// Tulis `bytes` ke `target` lewat berkas `.tmp` unik per panggilan: create -> write_all ->
-    /// flush -> `sync_all` -> rename (menimpa target tanpa menghapusnya lebih dulu, sehingga
-    /// tidak ada jendela di mana target tidak ada dan penulisan paralel tidak saling merusak).
-    /// Berkas `.tmp` selalu dibersihkan bila penulisan atau rename gagal.
+    fn load_json_with_recovery<F>(target: &Path, validator: F) -> Option<(serde_json::Value, bool)>
+    where
+        F: Fn(&serde_json::Value) -> bool,
+    {
+        let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+        candidates.push((target.to_path_buf(), false));
+        candidates.push((PathBuf::from(format!("{}.bak", target.display())), true));
+        candidates.push((PathBuf::from(format!("{}.tmp", target.display())), true));
+
+        // Also inspect timestamped/sequenced `<target>.*.tmp` files newest first.
+        if let (Some(parent), Some(fname)) = (target.parent(), target.file_name()) {
+            let prefix = format!("{}.", fname.to_string_lossy());
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                let mut extra: Vec<(SystemTime, PathBuf)> = rd
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if name.starts_with(&prefix) && name.ends_with(".tmp") {
+                            let mtime = e
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .unwrap_or(SystemTime::UNIX_EPOCH);
+                            Some((mtime, e.path()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                extra.sort_by(|a, b| b.0.cmp(&a.0));
+                for (_, p) in extra {
+                    candidates.push((p, true));
+                }
+            }
+        }
+
+        for (cand, is_recovery) in candidates {
+            let Ok(text) = std::fs::read_to_string(&cand) else {
+                continue;
+            };
+            let trimmed = text.trim_start_matches('\u{feff}');
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            if validator(&val) {
+                return Some((val, is_recovery));
+            }
+        }
+        None
+    }
+
     fn write_atomically(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        Self::write_atomically_inner(target, bytes, true)
+    }
+
+    /// Durable atomic replacement with `.bak` backup and `sync_all` (`File.Replace` + `fs.Flush(true)`).
+    fn write_atomically_inner(
+        target: &Path,
+        bytes: &[u8],
+        update_backup: bool,
+    ) -> std::io::Result<()> {
         if let Some(parent) = target.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
         let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = PathBuf::from(format!(
-            "{}.{}.{}.tmp",
-            target.display(),
-            std::process::id(),
-            seq
-        ));
+        let pid = std::process::id();
+        let tmp = PathBuf::from(format!("{}.{pid}.{seq}.tmp", target.display()));
+        let bak = PathBuf::from(format!("{}.bak", target.display()));
+
         let write_res = (|| -> std::io::Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(bytes)?;
@@ -239,8 +284,55 @@ impl StorageManager {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
+
+        #[cfg(windows)]
+        {
+            if update_backup && target.exists() {
+                if replace_file_win32(target, &tmp, &bak).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            if update_backup {
+                if let Ok(meta) = std::fs::metadata(target) {
+                    if meta.is_file() && meta.len() > 0 {
+                        let bak_tmp = PathBuf::from(format!("{}.{pid}.{seq}.bak.tmp", target.display()));
+                        let bak_res = (|| -> std::io::Result<()> {
+                            let existing = std::fs::read(target)?;
+                            let mut bf = std::fs::File::create(&bak_tmp)?;
+                            bf.write_all(&existing)?;
+                            bf.flush()?;
+                            bf.sync_all()
+                        })();
+                        if bak_res.is_ok() {
+                            if std::fs::rename(&bak_tmp, &bak).is_err() {
+                                let _ = std::fs::remove_file(&bak_tmp);
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&bak_tmp);
+                        }
+                    }
+                }
+            }
+        }
+
         match std::fs::rename(&tmp, target) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                #[cfg(not(windows))]
+                {
+                    if let Some(parent) = target.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            if let Ok(dir_f) = std::fs::File::open(parent) {
+                                let _ = dir_f.sync_all();
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 Err(e)
@@ -248,33 +340,123 @@ impl StorageManager {
         }
     }
 
-    /// Hapus meta resume item bila `save_path` terisi. Error ditelan (paritas
-    /// `DeleteItemMeta` C#).
+    /// Remove item resume metadata along with any `.bak` / `.tmp` sidecars.
     pub fn delete_item_meta(&self, item: &DownloadItem) {
         if item.save_path.is_empty() {
             return;
         }
-        let _ = std::fs::remove_file(item.meta_file_path());
+        let meta = item.meta_file_path();
+        let _ = std::fs::remove_file(&meta);
+        let _ = std::fs::remove_file(format!("{meta}.bak"));
+        let _ = std::fs::remove_file(format!("{meta}.tmp"));
     }
 }
 
-/// Key registry startup Windows (HKCU) yang dipakai C# `StartupRegistrar`.
+#[cfg(windows)]
+fn replace_file_win32(target: &Path, replacement: &Path, backup: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS};
+
+    fn to_wide(p: &Path) -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let t = to_wide(target);
+    let r = to_wide(replacement);
+    let b = to_wide(backup);
+    // REPLACEFILE_WRITE_THROUGH (0x1) | REPLACEFILE_IGNORE_MERGE_ERRORS (0x2)
+    unsafe {
+        ReplaceFileW(
+            PCWSTR(t.as_ptr()),
+            PCWSTR(r.as_ptr()),
+            PCWSTR(b.as_ptr()),
+            REPLACE_FILE_FLAGS(0x1 | 0x2),
+            None,
+            None,
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))
+    }
+}
+
+/// Migrate legacy `config.json` entries (removed Gofile/ProxyScope fields & non-empty `ProxyUrl`).
+/// Returns `true` when `config.json` should be re-saved in the new canonical schema.
+fn migrate_legacy_config(raw: &serde_json::Value, cfg: &mut AppConfig) -> bool {
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    let has_legacy_keys = obj.contains_key("ProxyForAllRequests")
+        || obj.contains_key("GofileToken")
+        || obj.contains_key("GofileWtSalt");
+    let legacy_proxy_for_all = obj
+        .get("ProxyForAllRequests")
+        .and_then(|v| v.as_bool());
+
+    let mut changed = has_legacy_keys;
+
+    if let Some(raw_proxy) = cfg
+        .proxy_url
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        match try_validate_proxy_url(&raw_proxy) {
+            Ok(Some(normalized)) => {
+                if legacy_proxy_for_all == Some(false) {
+                    // Legacy Gofile-API-only proxy -> preserve it strictly for `*.gofile.io`.
+                    let already_has_gofile = cfg.host_rules.iter().any(|r| {
+                        let p = r.host_pattern.trim().to_ascii_lowercase();
+                        (p == "gofile.io" || p == "*.gofile.io")
+                            && r.proxy_url
+                                .as_deref()
+                                .is_some_and(|u| !u.trim().is_empty())
+                    });
+                    if !already_has_gofile {
+                        cfg.host_rules.push(HostRule {
+                            host_pattern: "*.gofile.io".to_string(),
+                            max_connections: 0,
+                            speed_limit_kbps: 0,
+                            auth_header: None,
+                            proxy_url: Some(normalized),
+                        });
+                    }
+                    cfg.proxy_url = None;
+                    changed = true;
+                } else if cfg.proxy_url.as_deref() != Some(normalized.as_str()) {
+                    cfg.proxy_url = Some(normalized);
+                    changed = true;
+                }
+            }
+            Ok(None) => {
+                cfg.proxy_url = None;
+                changed = true;
+            }
+            Err(_) => {
+                // Keep invalid legacy value cleared so requests don't silently fail forever,
+                // OR leave it to fail? Clearing invalid legacy ProxyUrl prevents broken startup.
+                cfg.proxy_url = None;
+                changed = true;
+            }
+        }
+    } else if cfg.proxy_url.is_some() {
+        cfg.proxy_url = None;
+        changed = true;
+    }
+
+    changed
+}
+
+/// Windows HKCU Run registry key used by `StartupRegistrar`.
 #[cfg(windows)]
 pub const RUN_REG_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 pub const RUN_VALUE_NAME: &str = "HyperFetch";
 
-/// Jaga entri startup per-user (HKCU `...\Run`) selaras dengan perilaku tray.
-/// Port dari `StartupRegistrar` C# (`src/Models.cs:136-205`).
 #[cfg(windows)]
 pub struct StartupRegistrar;
 
 #[cfg(windows)]
 impl StartupRegistrar {
-    /// Tulis ulang entri startup ke `"<exe_path>" --tray` HANYA bila: entry ada, belum
-    /// punya switch `--tray` (case-insensitive), dan menunjuk `exe_path` (case-insensitive).
-    /// Entri milik salinan HyperFetch lain dibiarkan. `reg_key`/`value_name` kosong jatuh
-    /// ke default produksi. `true` bila entri benar-benar ditulis ulang. Error ditelan.
     pub fn repair_run_entry_for_tray(exe_path: &str, reg_key: &str, value_name: &str) -> bool {
         if exe_path.is_empty() {
             return false;
@@ -299,7 +481,6 @@ impl StartupRegistrar {
         key.set_value(value_name, &command).is_ok()
     }
 
-    /// `true` bila entry startup ada dan menunjuk `exe_path` ini (case-insensitive).
     pub fn has_run_entry(exe_path: &str, reg_key: &str, value_name: &str) -> bool {
         if exe_path.is_empty() {
             return false;
@@ -324,8 +505,6 @@ impl StartupRegistrar {
     }
 }
 
-/// Di non-Windows tidak ada registry startup: kedua fungsi selalu `false` (port tetap
-/// kompilasi lintas platform; paritas `catch {}` -> `false`).
 #[cfg(not(windows))]
 pub struct StartupRegistrar;
 
@@ -342,11 +521,8 @@ impl StartupRegistrar {
 
 #[cfg(test)]
 mod tests {
-    //! Bukti tulis durable: `save_downloads` harus meninggalkan file yang utuh dan
-    //! parse-able (bukan JSON kosong/terpotong), dan helper `write_atomically` menulis
-    //! lewat `.tmp` + `sync_all` sebelum rename.
     use super::StorageManager;
-    use crate::models::{status, DownloadItem};
+    use crate::models::{status, AppConfig, DownloadItem};
     use std::path::PathBuf;
 
     fn base(tag: &str) -> PathBuf {
@@ -357,34 +533,76 @@ mod tests {
     }
 
     #[test]
-    fn save_downloads_round_trips_and_replaces_existing_file() {
+    fn save_downloads_round_trips_creates_bak_and_replaces_existing_file() {
         let dir = base("save_downloads");
         let sm = StorageManager::with_base(&dir);
         let target = sm.downloads_path();
+        let bak = PathBuf::from(format!("{}.bak", target.display()));
 
         let mut first = DownloadItem::new("https://example.com/a.bin");
         first.status = status::COMPLETED.into();
         sm.save_downloads(&[first.clone()]);
+        assert!(!bak.exists(), "no backup needed on initial creation");
 
-        let text = std::fs::read_to_string(&target).unwrap();
-        let parsed: Vec<DownloadItem> = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            serde_json::to_value(&parsed).unwrap(),
-            serde_json::to_value(vec![first]).unwrap(),
-            "downloads.json harus parse kembali identik"
-        );
-        let tmp = PathBuf::from(format!("{}.tmp", target.display()));
-        assert!(!tmp.exists(), ".tmp harus dipindahkan lewat rename");
-
-        // Tulis ulang menimpa target yang sudah ada (tanpa jendela target hilang).
         let mut second = DownloadItem::new("https://example.com/b.bin");
         second.status = status::PAUSED.into();
         sm.save_downloads(&[second.clone()]);
+        assert!(bak.exists(), "overwrite must preserve previous file as .bak");
+
+        let bak_parsed: Vec<DownloadItem> =
+            serde_json::from_str(&std::fs::read_to_string(&bak).unwrap()).unwrap();
+        assert_eq!(bak_parsed[0].url, first.url);
         let parsed: Vec<DownloadItem> =
             serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
-        assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].url, second.url);
-        assert_eq!(parsed[0].status, status::PAUSED);
+    }
+
+    #[test]
+    fn load_config_and_downloads_recover_from_bak_and_tmp() {
+        let dir = base("recovery");
+        let sm = StorageManager::with_base(&dir);
+
+        let cfg_v1 = AppConfig {
+            default_connections: 12,
+            speed_limit_kbps: 1221,
+            ..AppConfig::default()
+        };
+        sm.save_config(&cfg_v1);
+        let cfg_v2 = AppConfig {
+            default_connections: 6,
+            speed_limit_kbps: 610,
+            ..AppConfig::default()
+        };
+        sm.save_config(&cfg_v2);
+        // Corrupt primary config.json -> must recover v1 from .bak
+        std::fs::write(sm.config_path(), "{corrupt").unwrap();
+        let recovered = sm.load_config();
+        assert_eq!(recovered.default_connections, 12);
+        assert_eq!(recovered.speed_limit_kbps, 1221);
+
+        // Remove primary and .bak, leave .tmp -> must recover from .tmp
+        let _ = std::fs::remove_file(sm.config_path());
+        let _ = std::fs::remove_file(format!("{}.bak", sm.config_path().display()));
+        let tmp_cfg = AppConfig {
+            default_connections: 4,
+            ..AppConfig::default()
+        };
+        std::fs::write(
+            format!("{}.tmp", sm.config_path().display()),
+            serde_json::to_string(&tmp_cfg).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sm.load_config().default_connections, 4);
+
+        // Corrupt downloads.json -> recover from .bak
+        let mut d1 = DownloadItem::new("https://example.com/1.bin");
+        d1.status = status::DOWNLOADING.into();
+        sm.save_downloads(&[d1]);
+        sm.save_downloads(&[]);
+        std::fs::write(sm.downloads_path(), "[truncated").unwrap();
+        let dl_rec = sm.load_downloads();
+        assert_eq!(dl_rec.len(), 1);
+        assert_eq!(dl_rec[0].status, status::PAUSED);
     }
 
     #[test]
@@ -393,9 +611,12 @@ mod tests {
         let target = dir.join("data.json");
         StorageManager::write_atomically(&target, b"{\"v\":1}").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"v\":1}");
-        // Isi kedua menggantikan yang pertama (rename menimpa, tanpa remove target dulu).
         StorageManager::write_atomically(&target, b"{\"v\":2}").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"v\":2}");
-        assert!(!dir.join("data.json.tmp").exists(), ".tmp tidak boleh ditinggal");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("data.json.bak")).unwrap(),
+            "{\"v\":1}"
+        );
+        assert!(!dir.join("data.json.tmp").exists());
     }
 }

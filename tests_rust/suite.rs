@@ -2,8 +2,8 @@ mod servers;
 
 #[test]
 fn crate_exposes_version() {
-    assert_eq!(hyperfetch::VERSION, "1.4.1");
-    assert_eq!(hyperfetch::models::AppConstants::VERSION, "1.4.1");
+    assert_eq!(hyperfetch::VERSION, "1.4.2");
+    assert_eq!(hyperfetch::models::AppConstants::VERSION, "1.4.2");
 }
 
 /// Stub pembatalan: `watch::Receiver<bool>` (tanpa `tokio-util`). Dipanggil dari modul
@@ -119,10 +119,17 @@ mod formatting {
     #[test]
     fn speed_and_eta_match_csharp() {
         assert_eq!(format_speed(0.0), "-");
-        assert_eq!(format_speed(2048.0), "2.00 KB/s");
+        assert_eq!(format_speed(2048.0), "0.02 Mbps");
+        assert_eq!(format_speed(125_000.0), "1.00 Mbps");
+        assert_eq!(format_speed(12_500_000.0), "100.0 Mbps");
         assert_eq!(format_speed_limit_short(0), "Unlimited");
-        assert_eq!(format_speed_limit_short(2048), "2 MB/s");
-        assert_eq!(format_speed_button_label(512), "Speed: 512 KB/s");
+        assert_eq!(format_speed_limit_short(122), "1 Mbps");
+        assert_eq!(format_speed_limit_short(1221), "10 Mbps");
+        assert_eq!(mbps_to_kbps(10.0), 1221);
+        assert_eq!(parse_speed_limit_mbps_to_kbps("2.5"), Ok(305));
+        assert_eq!(parse_speed_limit_mbps_to_kbps("0"), Ok(0));
+        assert_eq!(parse_speed_limit_mbps_to_kbps(""), Ok(0));
+        assert!(parse_speed_limit_mbps_to_kbps("-1").is_err());
         assert_eq!(format_eta(0, 100.0), "0s");
         assert_eq!(format_eta(100, 0.0), "--");
         assert_eq!(format_eta(1000, 100.0), "10 sec");
@@ -5256,10 +5263,11 @@ mod gui_table_click {
 /// `src/Dialogs.cs` (AddDownloadDialog `:125-214`, OptionsDialog `:227-364`) dan
 /// `src/MainForm.cs:1209-1231`. Semua aturan diuji headless, tanpa GPU.
 mod gui_dialogs {
+    use hyperfetch::format::{kbps_to_mbps, mbps_to_kbps, MAX_SPEED_LIMIT_MBPS};
     use hyperfetch::gui::dialogs::{
         add_url_buttons, add_url_result, config_from_options, draw_add_url, draw_options,
         options_buttons, options_from_config, AddUrlAction, AddUrlForm, DialogButtons,
-        OptionsAction, MAX_CONNECTIONS, MAX_SPEED_LIMIT_KBPS, MIN_CONNECTIONS,
+        OptionsAction, MAX_CONNECTIONS, MIN_CONNECTIONS,
     };
     use hyperfetch::gui::theme;
     use hyperfetch::models::{
@@ -5400,7 +5408,7 @@ mod gui_dialogs {
         let form = options_from_config(&cfg);
         assert_eq!(form.download_dir, "D:/dl/hf");
         assert_eq!(form.connections, 12);
-        assert_eq!(form.speed_limit_kbps, 2048);
+        assert!((form.speed_limit_mbps - kbps_to_mbps(2048)).abs() < 1e-6);
         assert!(form.light_theme);
         assert_eq!(form.captured_types, "ZIP EXE");
         assert_eq!(form.excluded_sites, "a.com b.com");
@@ -5430,7 +5438,7 @@ mod gui_dialogs {
         let cfg = AppConfig::default();
         let mut form = options_from_config(&cfg);
 
-        form.speed_limit_kbps = 2048;
+        form.speed_limit_mbps = 10.0;
         for (input, want) in [(0, 1), (-8, 1), (1, 1), (32, 32), (99, 32)] {
             form.connections = input;
             assert_eq!(
@@ -5441,15 +5449,20 @@ mod gui_dialogs {
         }
 
         form.connections = 8;
-        for (input, want) in [(-1, 0), (-1000, 0), (0, 0), (1_500_000, 1_000_000)] {
-            form.speed_limit_kbps = input;
+        for (input, want) in [
+            (-1.0, 0),
+            (-1000.0, 0),
+            (0.0, 0),
+            (10_000.0, mbps_to_kbps(MAX_SPEED_LIMIT_MBPS)),
+        ] {
+            form.speed_limit_mbps = input;
             assert_eq!(
                 config_from_options(&cfg, &form).speed_limit_kbps,
                 want,
-                "speed {input} harus di-clamp ke {want}"
+                "speed {input} Mbps harus di-clamp ke {want} KB/s"
             );
         }
-        assert_eq!(MAX_SPEED_LIMIT_KBPS, 1_000_000);
+        assert_eq!(MAX_SPEED_LIMIT_MBPS, 8_000.0);
     }
 
     /// `:293-311` radio tema memakai `DarkTheme.IsLightMode` (`Light`/`White`), dan
@@ -5473,7 +5486,7 @@ mod gui_dialogs {
         assert!(form.show_completion_popup);
         assert_eq!(form.captured_types, "PDF");
         assert_eq!(form.excluded_sites, "x.com");
-        assert_eq!(form.speed_limit_kbps, 512);
+        assert!((form.speed_limit_mbps - kbps_to_mbps(512)).abs() < 1e-6);
         assert_eq!(form.connections, 32, "koneksi config 99 di-clamp 32");
 
         assert!(
@@ -5543,7 +5556,7 @@ mod gui_dialogs {
         let mut form = options_from_config(&cfg);
         form.download_dir = "E:/elsewhere".to_string();
         form.connections = 30;
-        form.speed_limit_kbps = 1024;
+        form.speed_limit_mbps = 10.0;
         form.light_theme = true;
 
         assert_eq!(cfg, snapshot, "membuka dialog tidak mengubah config");
@@ -5586,7 +5599,7 @@ mod gui_dialogs {
         let mut form = options_from_config(&cfg);
         form.download_dir = "C:/Temp/hf-dl".to_string();
         form.connections = 12;
-        form.speed_limit_kbps = 2048;
+        form.speed_limit_mbps = 16.0;
         form.light_theme = true;
         form.captured_types = "ZIP PDF".to_string();
         form.excluded_sites = "example.org".to_string();
@@ -5613,7 +5626,7 @@ mod gui_dialogs {
             "dialog Settings tidak menyentuh ServerPort"
         );
         assert_eq!(loaded.theme_mode, "Light");
-        assert_eq!(loaded.speed_limit_kbps, 2048);
+        assert_eq!(loaded.speed_limit_kbps, mbps_to_kbps(16.0));
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -5892,7 +5905,7 @@ mod gui_dialogs {
             expected_hash: format!("sha256:{}", "b".repeat(64)),
             sha256_hash: "a".repeat(64),
             priority: 3,
-            speed_limit_kbps: 1024,
+            speed_limit_mbps: 8.0,
         };
         check_fit("Properties", 560.0, &mut |ui| {
             let _ = draw_properties(ui, p, &mut props);
@@ -6197,10 +6210,10 @@ mod gui_icon {
 /// Task 8 (C8): tray + menu. Bagian murni (label/urutan/id, tooltip, bulk action) diuji
 /// headless; bagian Win32 hanya wajib kompilasi (brief Task 8 catatan gate).
 mod gui_tray {
-    use hyperfetch::format::format_speed;
+    use hyperfetch::format::{format_speed, mbps_to_kbps};
     use hyperfetch::gui::tray::{
         clamp_tray_text, command_for_id, menu_entries, preset_label, tooltip_text,
-        tooltip_text_detailed, MenuEntry, TrayCommand, SPEED_PRESETS_KBPS, TRAY_TOOLTIP_MAX_CHARS,
+        tooltip_text_detailed, MenuEntry, TrayCommand, SPEED_PRESETS_MBPS, TRAY_TOOLTIP_MAX_CHARS,
     };
 
     /// Acuan C#: `MainForm.InitializeTray` (`src/MainForm.cs:568-595`) + `ClampTrayText`
@@ -6251,7 +6264,7 @@ mod gui_tray {
         let labels: Vec<&str> = items.iter().map(|(_, text)| text.as_str()).collect();
         assert_eq!(
             labels,
-            vec!["Unlimited", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s"]
+            vec!["Unlimited", "1 Mbps", "5 Mbps", "10 Mbps", "25 Mbps", "50 Mbps"]
         );
         let caps: Vec<u32> = items
             .iter()
@@ -6261,7 +6274,11 @@ mod gui_tray {
                 other => panic!("preset harus SetSpeedLimit, dapat {other:?}"),
             })
             .collect();
-        assert_eq!(caps, SPEED_PRESETS_KBPS);
+        let expected_caps: Vec<u32> = SPEED_PRESETS_MBPS
+            .iter()
+            .map(|&m| mbps_to_kbps(m as f64) as u32)
+            .collect();
+        assert_eq!(caps, expected_caps);
     }
 
     #[test]
@@ -6272,9 +6289,12 @@ mod gui_tray {
         assert_eq!(command_for_id(4), None, "id submenu induk bukan perintah");
         assert_eq!(command_for_id(5), Some(TrayCommand::ToggleTheme));
         assert_eq!(command_for_id(6), Some(TrayCommand::Exit));
-        for (index, cap) in SPEED_PRESETS_KBPS.iter().enumerate() {
+        for (index, mbps) in SPEED_PRESETS_MBPS.iter().enumerate() {
             let id = 101 + index as u32;
-            assert_eq!(command_for_id(id), Some(TrayCommand::SetSpeedLimit(*cap)));
+            assert_eq!(
+                command_for_id(id),
+                Some(TrayCommand::SetSpeedLimit(mbps_to_kbps(*mbps as f64) as u32))
+            );
         }
 
         assert_eq!(command_for_id(0), None, "id 0 bukan item menu");
@@ -6285,13 +6305,15 @@ mod gui_tray {
 
     #[test]
     fn preset_labels_match_format_utils() {
-        // C# `:585`: `cap == 0 ? "Unlimited" : FormatUtils.FormatSpeedLimitShort(cap)`.
         assert_eq!(preset_label(0), "Unlimited");
-        assert_eq!(preset_label(512), "512 KB/s");
-        assert_eq!(preset_label(2048), "2 MB/s");
-        assert_eq!(preset_label(1536), "1.5 MB/s");
-        for cap in SPEED_PRESETS_KBPS {
-            assert_eq!(preset_label(cap), hyperfetch::format::format_speed_limit_short(cap as i32));
+        assert_eq!(preset_label(1), "1 Mbps");
+        assert_eq!(preset_label(10), "10 Mbps");
+        assert_eq!(preset_label(50), "50 Mbps");
+        for mbps in SPEED_PRESETS_MBPS {
+            assert_eq!(
+                preset_label(mbps),
+                hyperfetch::format::format_speed_limit_mbps(mbps as f64)
+            );
         }
     }
 
@@ -6323,7 +6345,7 @@ mod gui_tray {
         let active = tooltip_text_detailed("Hyperfetch", 2, 1_500_000.0, 10014);
         assert_eq!(active, format!("Hyperfetch: 2 active ({})", format_speed(1_500_000.0)));
         assert!(active.contains("2 active"));
-        assert!(active.contains("MB/s"), "teks aktif memuat laju: {active}");
+        assert!(active.contains("Mbps"), "teks aktif memuat laju Mbps: {active}");
 
         let clamped = tooltip_text_detailed(&"Z".repeat(120), 0, 0.0, 65535);
         assert_eq!(clamped.chars().count(), 63);
@@ -6331,13 +6353,13 @@ mod gui_tray {
 }
 
 mod gui_app {
-    use hyperfetch::format::format_speed_limit_short;
+    use hyperfetch::format::format_speed_limit_mbps;
     use hyperfetch::gui::app::{
         centered_popup_position, footer_label, initial_state, toolbar_buttons, Layout, Panel,
         ShellState, CATEGORIES, FOOTER_HEIGHT, HEADER_HEIGHT, LAYOUT, PANEL_ORDER, RAIL_WIDTH,
-        SPEED_PRESETS_KBPS, TOOLBAR_BUTTONS, TOOLBAR_HEIGHT, WINDOW_SIZE,
+        TOOLBAR_BUTTONS, TOOLBAR_HEIGHT, WINDOW_SIZE,
     };
-    use hyperfetch::gui::tray::TrayCommand;
+    use hyperfetch::gui::tray::{TrayCommand, SPEED_PRESETS_MBPS};
     use hyperfetch::gui::viewmodel::parse_start_hidden;
 
     /// C# `MainForm.cs`: window 1180x700 (client), `topMenuBar` 48, rail 224 (`:226`),
@@ -6404,21 +6426,18 @@ mod gui_app {
     }
 
     #[test]
-    fn speed_presets_match_csharp() {
-        // `MainForm.cs:581-583`: `new int[] { 0, 512, 1024, 2048, 5120, 10240 }`.
-        assert_eq!(SPEED_PRESETS_KBPS, [0, 512, 1024, 2048, 5120, 10240]);
-        assert_eq!(SPEED_PRESETS_KBPS.len(), 6);
-        assert_eq!(format_speed_limit_short(SPEED_PRESETS_KBPS[0] as i32), "Unlimited");
+    fn speed_presets_use_unified_mbps() {
+        assert_eq!(SPEED_PRESETS_MBPS, [0, 1, 5, 10, 25, 50]);
+        assert_eq!(SPEED_PRESETS_MBPS.len(), 6);
+        assert_eq!(format_speed_limit_mbps(SPEED_PRESETS_MBPS[0] as f64), "Unlimited");
     }
 
     #[test]
-    fn footer_label_matches_csharp() {
-        // `MainForm.cs:1094-1099`: `≣ {total}   ↓ {speed}`; tanpa unduhan aktif -> "0.00 MB/s".
-        assert_eq!(footer_label(0, 0, 0.0), "≣ 0   ↓ 0.00 MB/s");
-        assert_eq!(footer_label(3, 0, 123.0), "≣ 3   ↓ 0.00 MB/s");
-        let active = footer_label(2, 1, 1_048_576.0);
-        assert!(active.starts_with("≣ 2   ↓ "), "label: {active}");
-        assert!(active.ends_with("/s"), "label memuat laju: {active}");
+    fn footer_label_uses_mbps() {
+        assert_eq!(footer_label(0, 0, 0.0), "≣ 0   ↓ 0.00 Mbps");
+        assert_eq!(footer_label(3, 0, 123.0), "≣ 3   ↓ 0.00 Mbps");
+        let active = footer_label(2, 1, 1_250_000.0);
+        assert_eq!(active, "≣ 2   ↓ 10.00 Mbps");
     }
 
     #[test]
@@ -6561,22 +6580,23 @@ mod gui_app {
     }
 
     #[test]
-    fn custom_speed_parser_handles_kbps_mbps_and_validation() {
-        use hyperfetch::gui::app::parse_custom_speed_kbps;
-        use hyperfetch::gui::dialogs::MAX_SPEED_LIMIT_KBPS;
+    fn mbps_speed_parser_handles_decimals_and_validation() {
+        use hyperfetch::format::{
+            mbps_to_kbps, parse_speed_limit_mbps_to_kbps, MAX_SPEED_LIMIT_MBPS,
+        };
 
-        assert_eq!(parse_custom_speed_kbps("0", false), Ok(0));
-        assert_eq!(parse_custom_speed_kbps(" 750 ", false), Ok(750));
-        assert_eq!(parse_custom_speed_kbps("2.5", true), Ok(2560));
-        assert_eq!(parse_custom_speed_kbps("1,5", true), Ok(1536));
-        assert_eq!(parse_custom_speed_kbps("0.2", false), Ok(1));
+        assert_eq!(parse_speed_limit_mbps_to_kbps("0"), Ok(0));
+        assert_eq!(parse_speed_limit_mbps_to_kbps(""), Ok(0));
+        assert_eq!(parse_speed_limit_mbps_to_kbps(" 10 "), Ok(mbps_to_kbps(10.0)));
+        assert_eq!(parse_speed_limit_mbps_to_kbps("2.5"), Ok(mbps_to_kbps(2.5)));
+        assert_eq!(parse_speed_limit_mbps_to_kbps("1,5"), Ok(mbps_to_kbps(1.5)));
+        assert_eq!(parse_speed_limit_mbps_to_kbps("0.01"), Ok(1));
         assert_eq!(
-            parse_custom_speed_kbps("9999999", true),
-            Ok(MAX_SPEED_LIMIT_KBPS as u32)
+            parse_speed_limit_mbps_to_kbps("9999999"),
+            Ok(mbps_to_kbps(MAX_SPEED_LIMIT_MBPS))
         );
-        assert!(parse_custom_speed_kbps("", false).is_err());
-        assert!(parse_custom_speed_kbps("-5", false).is_err());
-        assert!(parse_custom_speed_kbps("abc", false).is_err());
+        assert!(parse_speed_limit_mbps_to_kbps("-5").is_err());
+        assert!(parse_speed_limit_mbps_to_kbps("abc").is_err());
     }
 
     #[test]
@@ -7191,7 +7211,7 @@ mod gui_app {
                 expected_hash: format!("sha256:{}", "b".repeat(64)),
                 sha256_hash: "a".repeat(64),
                 priority: 3,
-                speed_limit_kbps: 1024,
+                speed_limit_mbps: 8.0,
             };
             render_ui_to_png(
                 &ctx,
@@ -7239,62 +7259,47 @@ mod gui_app {
             .unwrap();
         }
 
-        // 7. Custom Speed Limit Dialog (KB/s + MB/s toggles)
+        // 7. Download Progress Window — Settings Tab (unified Mbps, simplified Proxy)
         {
-            use hyperfetch::app::manager::DownloadManager;
-            use hyperfetch::gui::app::HyperFetchApp;
-            use std::sync::Arc;
             let ctx = egui::Context::default();
-            let dir = super::scratch("vis_custom_speed");
+            let mut item = DownloadItem::new("https://example.com/archive.iso");
+            item.id = "vis-settings-tab".into();
+            item.file_name = "ubuntu-24.04-desktop.iso".into();
+            item.status = status::DOWNLOADING.into();
+            item.total_bytes = 500 * 1024 * 1024;
+            item.downloaded_bytes = 120 * 1024 * 1024;
+            item.max_connections = 8;
             let cfg = AppConfig {
-                base_download_dir: dir.to_string_lossy().into_owned(),
+                speed_limit_kbps: hyperfetch::format::mbps_to_kbps(10.0),
+                max_concurrent_downloads: 4,
+                proxy_url: Some("socks5://127.0.0.1:1080".into()),
                 ..Default::default()
             };
-            let mgr = Arc::new(DownloadManager::new(cfg.clone(), dir));
-            let mut app = HyperFetchApp::new(mgr, cfg, false, None);
-            app.handle_tray_event(hyperfetch::gui::tray::TrayCommand::SetSpeedLimit(2048));
+            let mut state = UiState::new();
+            let mut active_tab = hyperfetch::gui::task_window::TaskTab::Settings;
+            let mut form = hyperfetch::gui::task_window::TaskSettingsForm::from_state(&cfg, &item);
             render_ui_to_png(
                 &ctx,
-                540,
-                260,
-                &out_dir.join("custom_speed_dialog.png"),
+                680,
+                420,
+                &out_dir.join("task_settings_tab.png"),
                 |ui| {
                     let p = *theme::palette();
                     egui::CentralPanel::default()
-                        .frame(egui::Frame::new().fill(p.bg_canvas))
+                        .frame(
+                            egui::Frame::new()
+                                .fill(p.bg_canvas)
+                                .inner_margin(egui::Margin::same(14)),
+                        )
                         .show(ui, |ui| {
-                            let mut input = "2048".to_string();
-                            let mut mbps = false;
-                            hyperfetch::gui::widgets::card(
+                            let _ = hyperfetch::gui::task_window::draw_task_window_with_settings(
                                 ui,
-                                &p,
-                                12.0,
-                                p.bg_surface,
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new("Set global bandwidth cap across all active downloads.")
-                                            .size(12.0)
-                                            .color(p.text_secondary),
-                                    );
-                                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.selectable_value(&mut mbps, true, "MB/s");
-                            ui.selectable_value(&mut mbps, false, "KB/s");
-                            ui.add_space(6.0);
-                            let field_w = ui.available_width().max(120.0);
-                            hyperfetch::gui::widgets::text_field_sized(
-                                ui,
-                                &p,
-                                "0 = Unlimited (e.g. 1500 or 2.5)",
-                                &mut input,
-                                field_w,
+                                &mut state,
+                                &item,
+                                &mut active_tab,
+                                &mut form,
                             );
                         });
-                    });
-                },
-            );
-        });
                 },
             )
             .unwrap();

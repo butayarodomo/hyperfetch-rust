@@ -1,201 +1,686 @@
-//! Token bucket speed limiters (global, per-item, and bounded per-host).
+//! Reservation-based GCRA speed limiters (global, per-item, and bounded per-host).
 //!
-//! Backwards compatible with `GlobalSpeedLimiter::{limit_kbps, set_limit_kbps, throttle}`
-//! while adding `CancellationToken`-aware throttling, `TokenBucketLimiter`, and
-//! `HostSpeedLimiterRegistry` (capped at `MAX_HOST_LIMITERS = 256` entries).
+//! Uses generation-tracked Theoretical Arrival Time (TAT) reservations with
+//! `tokio::sync::watch` wakeup broadcasts (async equivalent of `Monitor.Wait`/`PulseAll`),
+//! sliced `throttle_some*` writes, `refund_bytes` on cancellation/short writes, and
+//! combined reservation pacing so global/item/host caps never double-throttle.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
-use tokio::time::{sleep, Duration};
 use tokio_util::sync::CancellationToken;
 
-/// Ukuran chunk maksimum per giliran (paritas C# `Math.Min(remaining, 16384)`).
-const CHUNK: usize = 16 * 1024;
-/// Burst minimum token (paritas C# `Math.Max(16384.0, rate * 0.25)`).
-const MIN_BURST: f64 = 16384.0;
-/// Batas bawah/atas tidur per giliran, ms (paritas clamp C# `[5, 250]`).
-const MIN_SLEEP_MS: u64 = 5;
-const MAX_SLEEP_MS: u64 = 250;
-/// Irisan tidur supaya `cancel` diperiksa secara responsif saat memakai `watch::Receiver`.
-const SLEEP_SLICE_MS: u64 = 25;
-/// Batas atas jumlah entri di `HostSpeedLimiterRegistry` agar memori tidak tumbuh tanpa batas.
+use crate::models::HostRule;
+
+/// Minimum/maximum slice sizes for `throttle_some*` pacing.
+const MIN_SLICE_BYTES: usize = 512;
+const MAX_SLICE_BYTES: usize = 256 * 1024;
+/// Target slice duration (~40 ms) so low speeds stay smooth and responsive on drops.
+const TARGET_SLICE_SECS: f64 = 0.04;
+/// Burst window sizing: allows smooth OS timer jitter recovery without false low-speed caps.
+const MIN_BURST_BYTES: f64 = 4096.0;
+const MAX_BURST_BYTES: f64 = 2.0 * 1024.0 * 1024.0;
+const BURST_RATIO_SECS: f64 = 0.25;
+const MAX_BURST_SECS: f64 = 0.5;
+/// Upper bound on entries in `HostSpeedLimiterRegistry`.
 pub const MAX_HOST_LIMITERS: usize = 256;
 
-/// Hasil `throttle` ketika `cancel` sudah bernilai `true`.
+/// Returned when throttling is interrupted by cancellation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cancelled;
 
+/// A single GCRA reservation taken from one limiter.
+#[derive(Debug, Clone, Copy)]
+pub struct Reservation {
+    pub allow_at: Instant,
+    pub bytes: usize,
+    pub generation: u64,
+}
+
+/// Combined non-double-throttling reservation across global, per-item, and per-host limiters.
+#[derive(Debug, Clone, Copy)]
+pub struct CombinedReservation {
+    pub global: Option<Reservation>,
+    pub item: Option<Reservation>,
+    pub host: Option<Reservation>,
+    pub bytes: usize,
+}
+
+impl CombinedReservation {
+    /// Refund bytes that were reserved but not actually consumed (e.g. segment tail or drop).
+    pub fn refund_bytes(
+        &self,
+        unused: usize,
+        item: Option<&TokenBucketLimiter>,
+        host: Option<&TokenBucketLimiter>,
+    ) {
+        if unused == 0 {
+            return;
+        }
+        if let Some(res) = self.global {
+            GlobalSpeedLimiter::refund_bytes(unused.min(res.bytes), res.generation);
+        }
+        if let (Some(res), Some(lim)) = (self.item, item) {
+            lim.refund_bytes(unused.min(res.bytes), res.generation);
+        }
+        if let (Some(res), Some(lim)) = (self.host, host) {
+            lim.refund_bytes(unused.min(res.bytes), res.generation);
+        }
+    }
+}
+
 #[derive(Debug)]
-struct Bucket {
-    tokens: f64,
-    last: Instant,
+struct GcraState {
+    limit_kbps: i32,
+    rate_bps: f64,
+    tat: Instant,
+    generation: u64,
 }
 
-impl Bucket {
-    fn new() -> Self {
+impl GcraState {
+    fn new(kbps: i32) -> Self {
+        let stored = kbps.max(0);
         Self {
-            tokens: 0.0,
-            last: Instant::now(),
-        }
-    }
-
-    fn reset_for_limit(&mut self, kbps: i32) {
-        if kbps > 0 {
-            let bps = kbps as f64 * 1024.0;
-            self.tokens = self.tokens.min(bps * 0.25);
-        } else {
-            self.tokens = 0.0;
-        }
-        self.last = Instant::now();
-    }
-
-    fn take_or_sleep_ms(&mut self, remaining: usize, rate: f64) -> (usize, u64) {
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.last = now;
-
-        let max_burst = (rate * 0.25).max(MIN_BURST);
-        self.tokens = (self.tokens + elapsed * rate).min(max_burst);
-
-        let chunk = remaining.min(CHUNK);
-        if self.tokens >= chunk as f64 {
-            self.tokens -= chunk as f64;
-            (remaining - chunk, 0)
-        } else {
-            let deficit = chunk as f64 - self.tokens;
-            let ms = (deficit / rate * 1000.0).ceil();
-            (remaining, (ms as u64).clamp(MIN_SLEEP_MS, MAX_SLEEP_MS))
+            limit_kbps: stored,
+            rate_bps: kbps_to_bps(stored),
+            tat: Instant::now(),
+            generation: 0,
         }
     }
 }
 
-/// Limit dalam KB/s; `0` = tanpa batas. State global (bukan thread-local).
-static LIMIT_KBPS: AtomicI32 = AtomicI32::new(0);
-
-fn global_bucket() -> &'static Mutex<Bucket> {
-    static BUCKET: OnceLock<Mutex<Bucket>> = OnceLock::new();
-    BUCKET.get_or_init(|| Mutex::new(Bucket::new()))
+#[inline]
+fn kbps_to_bps(kbps: i32) -> f64 {
+    if kbps > 0 {
+        kbps as f64 * 1024.0
+    } else {
+        0.0
+    }
 }
 
-/// Token bucket limiter yang dapat dipakai per item atau per host.
+#[inline]
+fn burst_duration(rate_bps: f64) -> Duration {
+    if rate_bps <= 0.0 {
+        return Duration::ZERO;
+    }
+    let burst_bytes = (rate_bps * BURST_RATIO_SECS).clamp(MIN_BURST_BYTES, MAX_BURST_BYTES);
+    let secs = (burst_bytes / rate_bps).min(MAX_BURST_SECS);
+    Duration::from_secs_f64(secs)
+}
+
+#[inline]
+pub fn slice_size_for_rate(rate_bps: f64, requested: usize) -> usize {
+    if requested == 0 || rate_bps <= 0.0 {
+        return requested;
+    }
+    let target = (rate_bps * TARGET_SLICE_SECS).clamp(MIN_SLICE_BYTES as f64, MAX_SLICE_BYTES as f64);
+    requested.min((target.round() as usize).max(1))
+}
+
+/// Reservation-based GCRA speed limiter usable per item, per host, or globally.
 #[derive(Debug)]
 pub struct TokenBucketLimiter {
-    limit_kbps: AtomicI32,
-    bucket: Mutex<Bucket>,
+    state: Mutex<GcraState>,
+    gen_tx: watch::Sender<u64>,
 }
+
+/// Semantic alias matching C# `PerItemSpeedLimiter`.
+pub type PerItemSpeedLimiter = TokenBucketLimiter;
 
 impl TokenBucketLimiter {
     pub fn new(kbps: i32) -> Self {
-        let stored = kbps.max(0);
+        let (gen_tx, _) = watch::channel(0u64);
         Self {
-            limit_kbps: AtomicI32::new(stored),
-            bucket: Mutex::new(Bucket::new()),
+            state: Mutex::new(GcraState::new(kbps)),
+            gen_tx,
         }
     }
 
     pub fn limit_kbps(&self) -> i32 {
-        self.limit_kbps.load(Ordering::SeqCst)
+        self.state.lock().unwrap().limit_kbps
     }
 
+    pub fn rate_bytes_per_sec(&self) -> f64 {
+        self.state.lock().unwrap().rate_bps
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
+    }
+
+    pub fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.gen_tx.subscribe()
+    }
+
+    /// Update the rate limit (KB/s; `<= 0` = unlimited).
+    /// Bumps generation, resets TAT, and wakes all sleeping waiters immediately.
     pub fn set_limit_kbps(&self, kbps: i32) {
         let stored = kbps.max(0);
-        self.limit_kbps.store(stored, Ordering::SeqCst);
-        let mut b = self.bucket.lock().unwrap();
-        b.reset_for_limit(stored);
+        let new_gen = {
+            let mut st = self.state.lock().unwrap();
+            if st.limit_kbps == stored {
+                return;
+            }
+            st.limit_kbps = stored;
+            st.rate_bps = kbps_to_bps(stored);
+            st.tat = Instant::now();
+            st.generation = st.generation.wrapping_add(1);
+            st.generation
+        };
+        let _ = self.gen_tx.send(new_gen);
     }
 
-    fn rate_bytes_per_sec(&self) -> f64 {
-        let kbps = self.limit_kbps.load(Ordering::SeqCst);
-        if kbps > 0 {
-            kbps as f64 * 1024.0
-        } else {
-            0.0
+    /// Reserve `bytes` in the GCRA schedule. Returns `None` if unlimited or `bytes == 0`.
+    pub fn reserve(&self, bytes: usize) -> Option<Reservation> {
+        if bytes == 0 {
+            return None;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.rate_bps <= 0.0 {
+            return None;
+        }
+        let now = Instant::now();
+        let base = st.tat.max(now);
+        let emission = Duration::from_secs_f64(bytes as f64 / st.rate_bps);
+        let new_tat = base.checked_add(emission).unwrap_or(base);
+        let burst = burst_duration(st.rate_bps);
+        let allow_at = new_tat.checked_sub(burst).unwrap_or(now).max(now);
+        st.tat = new_tat;
+        Some(Reservation {
+            allow_at,
+            bytes,
+            generation: st.generation,
+        })
+    }
+
+    /// Return unused reserved bytes to the bucket if the limit generation is unchanged.
+    pub fn refund_bytes(&self, bytes: usize, generation: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.generation != generation || st.rate_bps <= 0.0 {
+            return;
+        }
+        let refund = Duration::from_secs_f64(bytes as f64 / st.rate_bps);
+        let now = Instant::now();
+        st.tat = st.tat.checked_sub(refund).unwrap_or(now).max(now);
+    }
+
+    pub fn suggest_slice(&self, requested: usize) -> usize {
+        let rate = self.rate_bytes_per_sec();
+        slice_size_for_rate(rate, requested)
+    }
+
+    /// Reserve and pace a slice of at most `requested` bytes with a `CancellationToken`.
+    /// Returns the number of bytes granted (`<= requested`).
+    pub async fn throttle_some(
+        &self,
+        requested: usize,
+        cancel: &CancellationToken,
+    ) -> Result<usize, Cancelled> {
+        if requested == 0 {
+            return Ok(0);
+        }
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Cancelled);
+            }
+            let mut gen_rx = self.subscribe_generation();
+            let start_gen = *gen_rx.borrow();
+            let slice = self.suggest_slice(requested);
+            let Some(res) = self.reserve(slice) else {
+                return Ok(requested);
+            };
+            let now = Instant::now();
+            if res.allow_at <= now {
+                return Ok(res.bytes);
+            }
+            let deadline = tokio::time::Instant::from_std(res.allow_at);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    self.refund_bytes(res.bytes, res.generation);
+                    return Err(Cancelled);
+                }
+                changed = wait_gen_change(&mut gen_rx, start_gen) => {
+                    if changed {
+                        self.refund_bytes(res.bytes, res.generation);
+                        continue;
+                    }
+                    return Ok(res.bytes);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Ok(res.bytes);
+                }
+            }
         }
     }
 
+    /// Reserve and pace a slice of at most `requested` bytes with a `watch::Receiver<bool>`.
+    pub async fn throttle_some_watch(
+        &self,
+        requested: usize,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<usize, Cancelled> {
+        if requested == 0 {
+            return Ok(0);
+        }
+        let mut cancel_rx = cancel.clone();
+        loop {
+            if *cancel_rx.borrow() {
+                return Err(Cancelled);
+            }
+            let mut gen_rx = self.subscribe_generation();
+            let start_gen = *gen_rx.borrow();
+            let slice = self.suggest_slice(requested);
+            let Some(res) = self.reserve(slice) else {
+                return Ok(requested);
+            };
+            let now = Instant::now();
+            if res.allow_at <= now {
+                return Ok(res.bytes);
+            }
+            let deadline = tokio::time::Instant::from_std(res.allow_at);
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut cancel_rx) => {
+                    self.refund_bytes(res.bytes, res.generation);
+                    return Err(Cancelled);
+                }
+                changed = wait_gen_change(&mut gen_rx, start_gen) => {
+                    if changed {
+                        self.refund_bytes(res.bytes, res.generation);
+                        continue;
+                    }
+                    return Ok(res.bytes);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Ok(res.bytes);
+                }
+            }
+        }
+    }
+
+    /// Pace the full `bytes` amount using sliced GCRA reservations.
     pub async fn throttle(
         &self,
         bytes: usize,
         cancel: &CancellationToken,
     ) -> Result<(), Cancelled> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        if cancel.is_cancelled() {
-            return Err(Cancelled);
-        }
-        if self.rate_bytes_per_sec() <= 0.0 {
-            return Ok(());
-        }
-
         let mut remaining = bytes;
         while remaining > 0 {
-            if cancel.is_cancelled() {
-                return Err(Cancelled);
+            let granted = self.throttle_some(remaining, cancel).await?;
+            if granted == 0 {
+                break;
             }
-            let rate = self.rate_bytes_per_sec();
-            if rate <= 0.0 {
-                return Ok(());
-            }
-            let sleep_ms = {
-                let mut b = self.bucket.lock().unwrap();
-                let (next_rem, ms) = b.take_or_sleep_ms(remaining, rate);
-                remaining = next_rem;
-                ms
-            };
-            if sleep_ms > 0 {
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(Cancelled),
-                    _ = sleep(Duration::from_millis(sleep_ms)) => {}
-                }
-            }
+            remaining -= granted;
         }
         Ok(())
     }
 
+    /// Pace the full `bytes` amount using sliced GCRA reservations and `watch::Receiver<bool>`.
     pub async fn throttle_watch(
         &self,
         bytes: usize,
         cancel: &watch::Receiver<bool>,
     ) -> Result<(), Cancelled> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        if *cancel.borrow() {
-            return Err(Cancelled);
-        }
-        if self.rate_bytes_per_sec() <= 0.0 {
-            return Ok(());
-        }
-
         let mut remaining = bytes;
         while remaining > 0 {
-            if *cancel.borrow() {
-                return Err(Cancelled);
+            let granted = self.throttle_some_watch(remaining, cancel).await?;
+            if granted == 0 {
+                break;
             }
-            let rate = self.rate_bytes_per_sec();
-            if rate <= 0.0 {
-                return Ok(());
-            }
-            let sleep_ms = {
-                let mut b = self.bucket.lock().unwrap();
-                let (next_rem, ms) = b.take_or_sleep_ms(remaining, rate);
-                remaining = next_rem;
-                ms
-            };
-            if sleep_ms > 0 {
-                sleep_cancellable(sleep_ms, cancel).await?;
-            }
+            remaining -= granted;
         }
         Ok(())
     }
 }
 
-/// Bounded LRU registry untuk per-host speed limiters (`MAX_HOST_LIMITERS = 256`).
+async fn wait_gen_change(rx: &mut watch::Receiver<u64>, start_gen: u64) -> bool {
+    if *rx.borrow() != start_gen {
+        return true;
+    }
+    loop {
+        if rx.changed().await.is_err() {
+            return false;
+        }
+        if *rx.borrow() != start_gen {
+            return true;
+        }
+    }
+}
+
+async fn wait_opt_gen_change(rx: &mut Option<(watch::Receiver<u64>, u64)>) -> bool {
+    let Some((r, start)) = rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return false;
+    };
+    wait_gen_change(r, *start).await
+}
+
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Returns `true` if any of global, item, or host limiters currently enforces a cap.
+pub fn any_limiter_active(
+    item: Option<&TokenBucketLimiter>,
+    host: Option<&TokenBucketLimiter>,
+) -> bool {
+    GlobalSpeedLimiter::limit_kbps() > 0
+        || item.is_some_and(|l| l.limit_kbps() > 0)
+        || host.is_some_and(|l| l.limit_kbps() > 0)
+}
+
+/// Pick a slice size governed by the slowest active limiter (global / item / host).
+pub fn combined_slice_size(
+    requested: usize,
+    item: Option<&TokenBucketLimiter>,
+    host: Option<&TokenBucketLimiter>,
+) -> usize {
+    let mut min_rate = f64::INFINITY;
+    let g = GlobalSpeedLimiter::instance().rate_bytes_per_sec();
+    if g > 0.0 {
+        min_rate = min_rate.min(g);
+    }
+    if let Some(l) = item {
+        let r = l.rate_bytes_per_sec();
+        if r > 0.0 {
+            min_rate = min_rate.min(r);
+        }
+    }
+    if let Some(l) = host {
+        let r = l.rate_bytes_per_sec();
+        if r > 0.0 {
+            min_rate = min_rate.min(r);
+        }
+    }
+    if min_rate.is_finite() {
+        slice_size_for_rate(min_rate, requested)
+    } else {
+        requested
+    }
+}
+
+fn refund_all(
+    r_g: Option<Reservation>,
+    r_i: Option<Reservation>,
+    r_h: Option<Reservation>,
+    item: Option<&TokenBucketLimiter>,
+    host: Option<&TokenBucketLimiter>,
+) {
+    if let Some(r) = r_g {
+        GlobalSpeedLimiter::refund_bytes(r.bytes, r.generation);
+    }
+    if let (Some(r), Some(l)) = (r_i, item) {
+        l.refund_bytes(r.bytes, r.generation);
+    }
+    if let (Some(r), Some(l)) = (r_h, host) {
+        l.refund_bytes(r.bytes, r.generation);
+    }
+}
+
+/// Reserve a single slice across Global, Item, and Host simultaneously and sleep for
+/// `max(allow_at)` (NOT the sum), completely eliminating global/item double-throttling.
+pub async fn throttle_some_combined(
+    requested: usize,
+    item: Option<&TokenBucketLimiter>,
+    host: Option<&TokenBucketLimiter>,
+    cancel: &CancellationToken,
+) -> Result<CombinedReservation, Cancelled> {
+    if requested == 0 {
+        return Ok(CombinedReservation {
+            global: None,
+            item: None,
+            host: None,
+            bytes: 0,
+        });
+    }
+    let global = GlobalSpeedLimiter::instance();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Cancelled);
+        }
+        let mut g_rx = global.subscribe_generation();
+        let g_gen = *g_rx.borrow();
+        let mut i_rx = item.map(|l| {
+            let rx = l.subscribe_generation();
+            let g = *rx.borrow();
+            (rx, g)
+        });
+        let mut h_rx = host.map(|l| {
+            let rx = l.subscribe_generation();
+            let g = *rx.borrow();
+            (rx, g)
+        });
+
+        let slice = combined_slice_size(requested, item, host);
+        // Canonical locking order: Global -> Item -> Host (deadlock-free).
+        let r_g = global.reserve(slice);
+        let r_i = item.and_then(|l| l.reserve(slice));
+        let r_h = host.and_then(|l| l.reserve(slice));
+
+        let mut target: Option<Instant> = None;
+        for r in [r_g, r_i, r_h].into_iter().flatten() {
+            target = Some(match target {
+                Some(cur) => cur.max(r.allow_at),
+                None => r.allow_at,
+            });
+        }
+        let Some(allow_at) = target else {
+            return Ok(CombinedReservation {
+                global: None,
+                item: None,
+                host: None,
+                bytes: requested,
+            });
+        };
+        if allow_at <= Instant::now() {
+            return Ok(CombinedReservation {
+                global: r_g,
+                item: r_i,
+                host: r_h,
+                bytes: slice,
+            });
+        }
+        let deadline = tokio::time::Instant::from_std(allow_at);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                refund_all(r_g, r_i, r_h, item, host);
+                return Err(Cancelled);
+            }
+            changed = wait_gen_change(&mut g_rx, g_gen) => {
+                if changed {
+                    refund_all(r_g, r_i, r_h, item, host);
+                    continue;
+                }
+            }
+            changed = wait_opt_gen_change(&mut i_rx) => {
+                if changed {
+                    refund_all(r_g, r_i, r_h, item, host);
+                    continue;
+                }
+            }
+            changed = wait_opt_gen_change(&mut h_rx) => {
+                if changed {
+                    refund_all(r_g, r_i, r_h, item, host);
+                    continue;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Ok(CombinedReservation {
+                    global: r_g,
+                    item: r_i,
+                    host: r_h,
+                    bytes: slice,
+                });
+            }
+        }
+        return Ok(CombinedReservation {
+            global: r_g,
+            item: r_i,
+            host: r_h,
+            bytes: slice,
+        });
+    }
+}
+
+/// Combined non-double-throttling reservation paced with a `watch::Receiver<bool>`.
+pub async fn throttle_some_combined_watch(
+    requested: usize,
+    item: Option<&TokenBucketLimiter>,
+    host: Option<&TokenBucketLimiter>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<CombinedReservation, Cancelled> {
+    if requested == 0 {
+        return Ok(CombinedReservation {
+            global: None,
+            item: None,
+            host: None,
+            bytes: 0,
+        });
+    }
+    let global = GlobalSpeedLimiter::instance();
+    let mut cancel_rx = cancel.clone();
+    loop {
+        if *cancel_rx.borrow() {
+            return Err(Cancelled);
+        }
+        let mut g_rx = global.subscribe_generation();
+        let g_gen = *g_rx.borrow();
+        let mut i_rx = item.map(|l| {
+            let rx = l.subscribe_generation();
+            let g = *rx.borrow();
+            (rx, g)
+        });
+        let mut h_rx = host.map(|l| {
+            let rx = l.subscribe_generation();
+            let g = *rx.borrow();
+            (rx, g)
+        });
+
+        let slice = combined_slice_size(requested, item, host);
+        let r_g = global.reserve(slice);
+        let r_i = item.and_then(|l| l.reserve(slice));
+        let r_h = host.and_then(|l| l.reserve(slice));
+
+        let mut target: Option<Instant> = None;
+        for r in [r_g, r_i, r_h].into_iter().flatten() {
+            target = Some(match target {
+                Some(cur) => cur.max(r.allow_at),
+                None => r.allow_at,
+            });
+        }
+        let Some(allow_at) = target else {
+            return Ok(CombinedReservation {
+                global: None,
+                item: None,
+                host: None,
+                bytes: requested,
+            });
+        };
+        if allow_at <= Instant::now() {
+            return Ok(CombinedReservation {
+                global: r_g,
+                item: r_i,
+                host: r_h,
+                bytes: slice,
+            });
+        }
+        let deadline = tokio::time::Instant::from_std(allow_at);
+        tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut cancel_rx) => {
+                refund_all(r_g, r_i, r_h, item, host);
+                return Err(Cancelled);
+            }
+            changed = wait_gen_change(&mut g_rx, g_gen) => {
+                if changed {
+                    refund_all(r_g, r_i, r_h, item, host);
+                    continue;
+                }
+            }
+            changed = wait_opt_gen_change(&mut i_rx) => {
+                if changed {
+                    refund_all(r_g, r_i, r_h, item, host);
+                    continue;
+                }
+            }
+            changed = wait_opt_gen_change(&mut h_rx) => {
+                if changed {
+                    refund_all(r_g, r_i, r_h, item, host);
+                    continue;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Ok(CombinedReservation {
+                    global: r_g,
+                    item: r_i,
+                    host: r_h,
+                    bytes: slice,
+                });
+            }
+        }
+        return Ok(CombinedReservation {
+            global: r_g,
+            item: r_i,
+            host: r_h,
+            bytes: slice,
+        });
+    }
+}
+
+/// Pace the full `bytes` amount across Global, Item, and Host without double-throttling.
+pub async fn throttle_combined(
+    bytes: usize,
+    item: Option<&TokenBucketLimiter>,
+    host: Option<&TokenBucketLimiter>,
+    cancel: &CancellationToken,
+) -> Result<(), Cancelled> {
+    let mut remaining = bytes;
+    while remaining > 0 {
+        let res = throttle_some_combined(remaining, item, host, cancel).await?;
+        if res.bytes == 0 {
+            break;
+        }
+        remaining -= res.bytes;
+    }
+    Ok(())
+}
+
+/// Pace the full `bytes` amount across Global, Item, and Host with `watch::Receiver<bool>`.
+pub async fn throttle_combined_watch(
+    bytes: usize,
+    item: Option<&TokenBucketLimiter>,
+    host: Option<&TokenBucketLimiter>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<(), Cancelled> {
+    let mut remaining = bytes;
+    while remaining > 0 {
+        let res = throttle_some_combined_watch(remaining, item, host, cancel).await?;
+        if res.bytes == 0 {
+            break;
+        }
+        remaining -= res.bytes;
+    }
+    Ok(())
+}
+
+/// Bounded LRU registry for per-host speed limiters (`MAX_HOST_LIMITERS = 256`).
 pub struct HostSpeedLimiterRegistry {
     cap: usize,
     inner: Mutex<HostLimiterMap>,
@@ -238,7 +723,11 @@ impl HostSpeedLimiterRegistry {
         }
         while guard.map.len() >= self.cap {
             if let Some(oldest) = guard.order.pop_front() {
-                guard.map.remove(&oldest);
+                if let Some(evicted) = guard.map.remove(&oldest) {
+                    // Do not leave a removed host limiter stale? No, evicted entries may still
+                    // be referenced by active downloads; keep their cap unless rule sync clears it.
+                    let _ = evicted;
+                }
             } else {
                 break;
             }
@@ -247,6 +736,34 @@ impl HostSpeedLimiterRegistry {
         guard.map.insert(normalized.clone(), limiter.clone());
         guard.order.push_back(normalized);
         limiter
+    }
+
+    /// Synchronize every cached per-host limiter with the latest `host_rules`.
+    /// Entries whose rule was removed or set to `<= 0` are immediately uncapped (`0`)
+    /// and evicted so active workers never stay stuck on stale caps.
+    pub fn sync_rules(&self, rules: &[HostRule]) {
+        let mut desired: HashMap<String, i32> = HashMap::new();
+        for rule in rules {
+            let k = rule.host_pattern.trim().to_ascii_lowercase();
+            if !k.is_empty() && rule.speed_limit_kbps > 0 {
+                desired.insert(k, rule.speed_limit_kbps);
+            }
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let mut to_remove = Vec::new();
+        for (key, lim) in &guard.map {
+            match desired.get(key) {
+                Some(&kbps) => lim.set_limit_kbps(kbps),
+                None => {
+                    lim.set_limit_kbps(0);
+                    to_remove.push(key.clone());
+                }
+            }
+        }
+        for key in to_remove {
+            guard.map.remove(&key);
+            guard.order.retain(|k| k != &key);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -258,124 +775,60 @@ impl HostSpeedLimiterRegistry {
     }
 }
 
-/// Limiter kecepatan global untuk seluruh worker engine.
+/// Global speed limiter shared across all engine workers and streams.
 pub struct GlobalSpeedLimiter;
 
 impl GlobalSpeedLimiter {
-    /// Batas laju saat ini (KB/s). `0` = tanpa batas.
+    pub fn instance() -> &'static TokenBucketLimiter {
+        static GLOBAL: OnceLock<TokenBucketLimiter> = OnceLock::new();
+        GLOBAL.get_or_init(|| TokenBucketLimiter::new(0))
+    }
+
+    /// Current global cap in KB/s (`0` = unlimited).
     pub fn limit_kbps() -> i32 {
-        LIMIT_KBPS.load(Ordering::SeqCst)
+        Self::instance().limit_kbps()
     }
 
-    /// Tetapkan batas laju (KB/s). Nilai `<= 0` berarti tanpa batas.
+    /// Set global cap in KB/s (`<= 0` = unlimited). Wakes all waiting workers immediately.
     pub fn set_limit_kbps(kbps: i32) {
-        let stored = if kbps > 0 { kbps } else { 0 };
-        LIMIT_KBPS.store(stored, Ordering::SeqCst);
-        let mut b = global_bucket().lock().unwrap();
-        b.reset_for_limit(stored);
+        Self::instance().set_limit_kbps(kbps);
     }
 
-    fn rate_bytes_per_sec() -> f64 {
-        let kbps = LIMIT_KBPS.load(Ordering::SeqCst);
-        if kbps > 0 {
-            kbps as f64 * 1024.0
-        } else {
-            0.0
-        }
+    pub fn generation() -> u64 {
+        Self::instance().generation()
     }
 
-    /// Throttle memakai `watch::Receiver<bool>`.
+    pub fn subscribe_generation() -> watch::Receiver<u64> {
+        Self::instance().subscribe_generation()
+    }
+
+    pub fn reserve(bytes: usize) -> Option<Reservation> {
+        Self::instance().reserve(bytes)
+    }
+
+    pub fn refund_bytes(bytes: usize, generation: u64) {
+        Self::instance().refund_bytes(bytes, generation);
+    }
+
+    /// Throttle using `watch::Receiver<bool>`.
     pub async fn throttle(bytes: usize, cancel: &watch::Receiver<bool>) -> Result<(), Cancelled> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        if *cancel.borrow() {
-            return Err(Cancelled);
-        }
-        if Self::rate_bytes_per_sec() <= 0.0 {
-            return Ok(());
-        }
-
-        let mut remaining = bytes;
-        while remaining > 0 {
-            if *cancel.borrow() {
-                return Err(Cancelled);
-            }
-            let rate = Self::rate_bytes_per_sec();
-            if rate <= 0.0 {
-                return Ok(());
-            }
-
-            let sleep_ms = {
-                let mut b = global_bucket().lock().unwrap();
-                let (next_rem, ms) = b.take_or_sleep_ms(remaining, rate);
-                remaining = next_rem;
-                ms
-            };
-
-            if sleep_ms > 0 {
-                sleep_cancellable(sleep_ms, cancel).await?;
-            }
-        }
-        Ok(())
+        Self::instance().throttle_watch(bytes, cancel).await
     }
 
-    /// Throttle memakai `tokio_util::sync::CancellationToken`.
+    /// Throttle using `tokio_util::sync::CancellationToken`.
     pub async fn throttle_token(
         bytes: usize,
         cancel: &CancellationToken,
     ) -> Result<(), Cancelled> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        if cancel.is_cancelled() {
-            return Err(Cancelled);
-        }
-        if Self::rate_bytes_per_sec() <= 0.0 {
-            return Ok(());
-        }
-
-        let mut remaining = bytes;
-        while remaining > 0 {
-            if cancel.is_cancelled() {
-                return Err(Cancelled);
-            }
-            let rate = Self::rate_bytes_per_sec();
-            if rate <= 0.0 {
-                return Ok(());
-            }
-
-            let sleep_ms = {
-                let mut b = global_bucket().lock().unwrap();
-                let (next_rem, ms) = b.take_or_sleep_ms(remaining, rate);
-                remaining = next_rem;
-                ms
-            };
-
-            if sleep_ms > 0 {
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(Cancelled),
-                    _ = sleep(Duration::from_millis(sleep_ms)) => {}
-                }
-            }
-        }
-        Ok(())
+        Self::instance().throttle(bytes, cancel).await
     }
-}
 
-/// `sleep` sejumlah `ms`, memeriksa `cancel` di antara irisan supaya responsif.
-async fn sleep_cancellable(ms: u64, cancel: &watch::Receiver<bool>) -> Result<(), Cancelled> {
-    let deadline = Instant::now() + Duration::from_millis(ms);
-    loop {
-        if *cancel.borrow() {
-            return Err(Cancelled);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(());
-        }
-        let slice = (deadline - now).min(Duration::from_millis(SLEEP_SLICE_MS));
-        sleep(slice).await;
+    /// Sliced throttle using `CancellationToken`.
+    pub async fn throttle_some(
+        requested: usize,
+        cancel: &CancellationToken,
+    ) -> Result<usize, Cancelled> {
+        Self::instance().throttle_some(requested, cancel).await
     }
 }
 
@@ -384,7 +837,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn raising_limit_mid_transfer_takes_effect() {
+    async fn raising_limit_mid_transfer_takes_effect_immediately() {
         let (_tx, rx) = watch::channel(false);
         GlobalSpeedLimiter::set_limit_kbps(64);
         let worker_rx = rx.clone();
@@ -394,30 +847,48 @@ mod tests {
                 .await
                 .unwrap();
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         GlobalSpeedLimiter::set_limit_kbps(0);
         worker.await.unwrap();
         let elapsed = start.elapsed();
         GlobalSpeedLimiter::set_limit_kbps(0);
         assert!(
-            elapsed < Duration::from_millis(1500),
-            "limit naik tidak berlaku: {elapsed:?}"
+            elapsed < Duration::from_millis(500),
+            "limit raise must wake immediately: {elapsed:?}"
         );
     }
 
     #[tokio::test]
-    async fn cancelled_transfer_returns_err() {
+    async fn cancelled_transfer_returns_err_and_refunds() {
+        let lim = TokenBucketLimiter::new(64);
         let (tx, rx) = watch::channel(false);
-        GlobalSpeedLimiter::set_limit_kbps(64);
         tx.send(true).unwrap();
         let start = Instant::now();
-        let res = GlobalSpeedLimiter::throttle(256 * 1024, &rx).await;
+        let res = lim.throttle_watch(256 * 1024, &rx).await;
         let elapsed = start.elapsed();
-        GlobalSpeedLimiter::set_limit_kbps(0);
         assert_eq!(res, Err(Cancelled));
+        assert!(elapsed < Duration::from_millis(200));
+
+        // Ensure cancelling a waiting reservation refunds its TAT so a subsequent waiter
+        // does not inherit stale debt.
+        let tok = CancellationToken::new();
+        let tok_c = tok.clone();
+        let lim = Arc::new(TokenBucketLimiter::new(100)); // ~100 KB/s
+        // Drain burst first with a small reserve.
+        let _ = lim.reserve(25 * 1024);
+        let lim_w = lim.clone();
+        let waiter = tokio::spawn(async move { lim_w.throttle(64 * 1024, &tok_c).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tok.cancel();
+        assert_eq!(waiter.await.unwrap(), Err(Cancelled));
+
+        let t0 = Instant::now();
+        let fresh = lim.throttle_some(4 * 1024, &CancellationToken::new()).await;
+        assert!(fresh.is_ok());
         assert!(
-            elapsed < Duration::from_millis(500),
-            "cancel harus segera: {elapsed:?}"
+            t0.elapsed() < Duration::from_millis(300),
+            "refunded reservation should not stall next caller: {:?}",
+            t0.elapsed()
         );
     }
 }

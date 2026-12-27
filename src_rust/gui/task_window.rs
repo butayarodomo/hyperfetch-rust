@@ -17,14 +17,109 @@
 
 use std::path::Path;
 
-use crate::format::{format_bytes, format_eta, format_speed};
-use crate::models::{status, DownloadItem};
+use crate::format::{
+    format_bytes, format_eta, format_mbps_value, format_speed, kbps_to_mbps,
+    parse_speed_limit_mbps_to_kbps,
+};
+use crate::models::{status, AppConfig, DownloadItem};
+use crate::proxy::try_validate_proxy_url;
 
 use super::viewmodel::{OpenKind, PopupState, UiState};
-use super::{icons, theme, widgets};
+use super::{dialogs, icons, theme, widgets};
 
-/// Label tab header kartu jendela task (hanya `"Info"` — kontrol `"Part Info"` hanya ada sekali di bar bawah).
-pub const HEADER_TABS: &[&str] = &["Info"];
+/// Tab aktif di dalam kartu jendela progress unduhan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskTab {
+    #[default]
+    Info,
+    Settings,
+}
+
+/// Form Settings inline di dalam jendela progress unduhan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskSettingsForm {
+    pub speed_limit_mbps: String,
+    pub connections: i32,
+    pub max_concurrent_downloads: i32,
+    pub proxy_url: String,
+    pub open_progress_on_capture: bool,
+    pub show_completion_popup: bool,
+    pub ask_before_capture: bool,
+    pub use_temp_part_file: bool,
+    pub auto_resume_on_network_restore: bool,
+    pub validation_error: Option<String>,
+    pub dirty: bool,
+}
+
+impl TaskSettingsForm {
+    pub fn from_state(cfg: &AppConfig, item: &DownloadItem) -> Self {
+        let speed_limit_mbps = if cfg.speed_limit_kbps > 0 {
+            format_mbps_value(kbps_to_mbps(cfg.speed_limit_kbps))
+        } else {
+            "0".to_string()
+        };
+        Self {
+            speed_limit_mbps,
+            connections: dialogs::clamp_connections(item.max_connections),
+            max_concurrent_downloads: cfg.max_concurrent_downloads.clamp(1, 16),
+            proxy_url: cfg.proxy_url.clone().unwrap_or_default(),
+            open_progress_on_capture: cfg.show_progress_dialog_on_capture,
+            show_completion_popup: cfg.show_completion_popup,
+            ask_before_capture: cfg.ask_before_capture,
+            use_temp_part_file: cfg.use_temp_part_file,
+            auto_resume_on_network_restore: cfg.auto_resume_on_network_restore,
+            validation_error: None,
+            dirty: false,
+        }
+    }
+
+    pub fn reset_from(&mut self, cfg: &AppConfig, item: &DownloadItem) {
+        *self = Self::from_state(cfg, item);
+    }
+
+    /// Validasi input Speed Limiter (Mbps) dan Proxy URL.
+    /// Mengembalikan `(speed_limit_kbps, normalized_proxy_url)`.
+    pub fn validate(&self) -> Result<(i32, Option<String>), String> {
+        let kbps = parse_speed_limit_mbps_to_kbps(&self.speed_limit_mbps)?;
+        let proxy = try_validate_proxy_url(&self.proxy_url)?;
+        Ok((kbps, proxy))
+    }
+
+    /// Terapkan draft ini ke salinan `AppConfig` dan kembalikan `(config, clamped_connections)`.
+    pub fn apply_into_config(&self, cfg: &AppConfig) -> Result<(AppConfig, i32), String> {
+        let (kbps, proxy) = self.validate()?;
+        let mut out = cfg.clone();
+        out.speed_limit_kbps = kbps;
+        out.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 16);
+        out.proxy_url = proxy;
+        out.show_progress_dialog_on_capture = self.open_progress_on_capture;
+        out.show_completion_popup = self.show_completion_popup;
+        out.ask_before_capture = self.ask_before_capture;
+        out.use_temp_part_file = self.use_temp_part_file;
+        out.auto_resume_on_network_restore = self.auto_resume_on_network_restore;
+        Ok((out, dialogs::clamp_connections(self.connections)))
+    }
+
+    /// Salin draft (termasuk suntingan belum tersimpan) ke [`dialogs::OptionsForm`] saat
+    /// pengguna menekan `More...`.
+    pub fn copy_into_options_form(&self, opts: &mut dialogs::OptionsForm) {
+        if let Ok(kbps) = parse_speed_limit_mbps_to_kbps(&self.speed_limit_mbps) {
+            opts.speed_limit_mbps = dialogs::clamp_speed_limit_mbps(kbps_to_mbps(kbps));
+        }
+        opts.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 16);
+        opts.proxy_url = self.proxy_url.clone();
+        opts.proxy_error = None;
+        opts.open_progress_on_capture = self.open_progress_on_capture;
+        opts.show_completion_popup = self.show_completion_popup;
+        opts.ask_before_capture = self.ask_before_capture;
+        opts.use_temp_part_file = self.use_temp_part_file;
+        opts.auto_resume_on_network_restore = self.auto_resume_on_network_restore;
+        opts.active_tab = dialogs::SettingsTab::NetworkProxy;
+    }
+}
+
+/// Label tab header kartu jendela task (`"Info"` dan `"Settings"`).
+pub const HEADER_TABS: &[&str] = &["Info", "Settings"];
 
 /// Kembalikan label tab header kartu jendela task.
 pub fn header_tabs() -> &'static [&'static str] {
@@ -205,7 +300,7 @@ pub fn latency_label(item: &DownloadItem) -> String {
 }
 
 /// Aksi interaktif dari jendela task per frame untuk diproses host OS window/manager.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TaskWindowAction {
     None,
     TogglePauseResume,
@@ -213,11 +308,75 @@ pub enum TaskWindowAction {
     OpenFolder,
     Close,
     RefreshUrl,
+    ApplySettings(Box<TaskSettingsForm>),
+    ResetSettings,
+    OpenMoreSettings(Box<TaskSettingsForm>),
 }
 
 /// Gambar jendela progress/completed untuk `item` ke `ui` (wrapper kompatibel tanpa return aksi).
 pub fn draw_task_window(ui: &mut egui::Ui, state: &mut UiState, item: &DownloadItem) {
     let _ = draw_task_window_interactive(ui, state, item);
+}
+
+/// Gambar jendela progress/completed dengan tab `Info` dan `Settings`.
+pub fn draw_task_window_with_settings(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    item: &DownloadItem,
+    active_tab: &mut TaskTab,
+    settings_form: &mut TaskSettingsForm,
+) -> TaskWindowAction {
+    state.tick_popup(item);
+
+    let popup = state.popup_for(item).clone();
+    let labels = buttons(&popup, item);
+
+    if popup.completed_view {
+        draw_completed_body(ui, state, item, &labels)
+    } else {
+        let base_h = if *active_tab == TaskTab::Settings {
+            420.0
+        } else if popup.part_info_expanded {
+            460.0
+        } else {
+            296.0
+        };
+        let needed_h = base_h + if *active_tab == TaskTab::Info { progress_extra_height(item) } else { 0.0 };
+        if ui.available_height() < needed_h {
+            let mut action = TaskWindowAction::None;
+            ui.scope(|ui| {
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                egui::ScrollArea::vertical()
+                    .id_salt(("progress_outer_scroll", &item.id))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        action = draw_progress_body(
+                            ui,
+                            state,
+                            item,
+                            &popup,
+                            &labels,
+                            true,
+                            active_tab,
+                            Some(settings_form),
+                        );
+                    });
+            });
+            action
+        } else {
+            draw_progress_body(
+                ui,
+                state,
+                item,
+                &popup,
+                &labels,
+                false,
+                active_tab,
+                Some(settings_form),
+            )
+        }
+    }
 }
 
 /// Tambahan tinggi dinamis di luar kartu dasar jendela progress (hash, error/verifying, note).
@@ -272,6 +431,7 @@ pub fn draw_task_window_interactive(
     let popup = state.popup_for(item).clone();
     let labels = buttons(&popup, item);
 
+    let mut tab = TaskTab::Info;
     if popup.completed_view {
         draw_completed_body(ui, state, item, &labels)
     } else {
@@ -290,12 +450,12 @@ pub fn draw_task_window_interactive(
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        action = draw_progress_body(ui, state, item, &popup, &labels, true);
+                        action = draw_progress_body(ui, state, item, &popup, &labels, true, &mut tab, None);
                     });
             });
             action
         } else {
-            draw_progress_body(ui, state, item, &popup, &labels, false)
+            draw_progress_body(ui, state, item, &popup, &labels, false, &mut tab, None)
         }
     }
 }
@@ -345,8 +505,9 @@ fn header_tab_pill(
         .clicked()
 }
 
-/// Panel progress: tab `Info` / `Part Info`, kartu info
+/// Panel progress: tab `Info` / `Settings`, kartu info
 /// 2-kolom rata, pil meter gradien, bar tombol pil aksi, peta segmen & tabel segmen zebra.
+#[allow(clippy::too_many_arguments)]
 fn draw_progress_body(
     ui: &mut egui::Ui,
     state: &mut UiState,
@@ -354,6 +515,8 @@ fn draw_progress_body(
     popup: &PopupState,
     labels: &[&'static str],
     in_outer_scroll: bool,
+    active_tab: &mut TaskTab,
+    mut settings_form: Option<&mut TaskSettingsForm>,
 ) -> TaskWindowAction {
     let p = theme::palette();
     let pct = item.progress_percent().clamp(0.0, 100.0);
@@ -366,8 +529,9 @@ fn draw_progress_body(
         .count();
     let total_parts = item.segments.len().max(item.max_connections.max(1) as usize);
     let mut refresh_requested = false;
+    let mut settings_action = TaskWindowAction::None;
 
-    // 1. Kartu Info utama.
+    // 1. Kartu Info / Settings utama.
     egui::Frame::new()
         .fill(p.bg_surface)
         .stroke(egui::Stroke::new(1.0, p.border_subtle))
@@ -386,7 +550,21 @@ fn draw_progress_body(
                 .inner_margin(egui::Margin::symmetric(12, 7))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let _ = header_tab_pill(ui, p, "info", "Info", true);
+                        if header_tab_pill(ui, p, "info", "Info", *active_tab == TaskTab::Info) {
+                            *active_tab = TaskTab::Info;
+                        }
+                        if settings_form.is_some() {
+                            ui.add_space(4.0);
+                            if header_tab_pill(
+                                ui,
+                                p,
+                                "settings",
+                                "Settings",
+                                *active_tab == TaskTab::Settings,
+                            ) {
+                                *active_tab = TaskTab::Settings;
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let pct_col = if item.status == status::ERROR {
                                 p.accent_danger
@@ -417,9 +595,14 @@ fn draw_progress_body(
                     });
                 });
 
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
+            if *active_tab == TaskTab::Settings {
+                if let Some(form) = settings_form.as_deref_mut() {
+                    settings_action = draw_settings_tab_content(ui, p, form);
+                }
+            } else {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let key_w = 72.0;
                     let meta_row = |ui: &mut egui::Ui,
@@ -715,7 +898,12 @@ fn draw_progress_body(
                         );
                     }
                 });
+            }
         });
+
+    if *active_tab == TaskTab::Settings {
+        return settings_action;
+    }
 
     // 2. Bilah progress pill penuh di luar kartu (paritas DownloadProgressForm.cs:316-326).
     ui.add_space(8.0);
@@ -737,6 +925,223 @@ fn draw_progress_body(
         draw_segment_table(ui, item, in_outer_scroll);
     }
 
+    action
+}
+
+/// Isi tab Settings inline di dalam jendela progress unduhan.
+fn draw_settings_tab_content(
+    ui: &mut egui::Ui,
+    p: &theme::Palette,
+    form: &mut TaskSettingsForm,
+) -> TaskWindowAction {
+    let mut action = TaskWindowAction::None;
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // Speed Limiter (Mbps)
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(140.0, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("Speed limit (Mbps)")
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    },
+                );
+                let prev = form.speed_limit_mbps.clone();
+                widgets::text_field_sized(ui, p, "0 = Unlimited (e.g. 10 or 2.5)", &mut form.speed_limit_mbps, 160.0);
+                if form.speed_limit_mbps != prev {
+                    form.dirty = true;
+                    form.validation_error = None;
+                }
+                ui.label(
+                    egui::RichText::new("0 = Unlimited")
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
+            });
+
+            // Connections + Max concurrent
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(140.0, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("Connections")
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    },
+                );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut form.connections)
+                            .range(dialogs::MIN_CONNECTIONS..=dialogs::MAX_CONNECTIONS),
+                    )
+                    .changed()
+                {
+                    form.dirty = true;
+                }
+                ui.add_space(20.0);
+                ui.label(
+                    egui::RichText::new("Max concurrent")
+                        .size(12.0)
+                        .color(p.text_secondary),
+                );
+                if ui
+                    .add(egui::DragValue::new(&mut form.max_concurrent_downloads).range(1..=16))
+                    .changed()
+                {
+                    form.dirty = true;
+                }
+            });
+
+            // Simplified Proxy URL
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(140.0, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("Proxy URL")
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    },
+                );
+                let prev = form.proxy_url.clone();
+                let w = ui.available_width().max(180.0);
+                widgets::text_field_sized(
+                    ui,
+                    p,
+                    "Optional: http://host:port or socks5://host:port",
+                    &mut form.proxy_url,
+                    w,
+                );
+                if form.proxy_url != prev {
+                    form.dirty = true;
+                    form.validation_error = None;
+                }
+            });
+
+            // Options checkboxes
+            ui.separator();
+            ui.columns(2, |cols| {
+                if cols[0]
+                    .checkbox(
+                        &mut form.open_progress_on_capture,
+                        "Open progress window on start",
+                    )
+                    .changed()
+                {
+                    form.dirty = true;
+                }
+                if cols[0]
+                    .checkbox(
+                        &mut form.show_completion_popup,
+                        "Show completion popup",
+                    )
+                    .changed()
+                {
+                    form.dirty = true;
+                }
+                if cols[0]
+                    .checkbox(
+                        &mut form.ask_before_capture,
+                        "Confirm browser captures",
+                    )
+                    .changed()
+                {
+                    form.dirty = true;
+                }
+                if cols[1]
+                    .checkbox(&mut form.use_temp_part_file, "Use .hfpart temp file")
+                    .changed()
+                {
+                    form.dirty = true;
+                }
+                if cols[1]
+                    .checkbox(
+                        &mut form.auto_resume_on_network_restore,
+                        "Auto-resume on reconnect",
+                    )
+                    .changed()
+                {
+                    form.dirty = true;
+                }
+            });
+
+            if let Some(err) = &form.validation_error {
+                ui.label(
+                    egui::RichText::new(err)
+                        .size(11.0)
+                        .color(p.accent_danger),
+                );
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if widgets::action_pill_button(
+                    ui,
+                    p,
+                    Some("settings"),
+                    "More...",
+                    widgets::ButtonKind::Ghost,
+                    true,
+                    egui::vec2(92.0, 32.0),
+                )
+                .clicked()
+                {
+                    action = TaskWindowAction::OpenMoreSettings(Box::new(form.clone()));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if widgets::action_pill_button(
+                        ui,
+                        p,
+                        Some("check"),
+                        "Apply",
+                        widgets::ButtonKind::Primary,
+                        true,
+                        egui::vec2(90.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        match form.validate() {
+                            Ok(_) => {
+                                form.validation_error = None;
+                                action = TaskWindowAction::ApplySettings(Box::new(form.clone()));
+                            }
+                            Err(err) => {
+                                form.validation_error = Some(err);
+                            }
+                        }
+                    }
+                    if widgets::action_pill_button(
+                        ui,
+                        p,
+                        None,
+                        "Reset",
+                        widgets::ButtonKind::Ghost,
+                        true,
+                        egui::vec2(82.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        action = TaskWindowAction::ResetSettings;
+                    }
+                });
+            });
+        });
     action
 }
 

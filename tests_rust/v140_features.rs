@@ -960,6 +960,9 @@ async fn suite6_limiter_host_rules_scheduler_socks5_zip_network_updater_ui() {
     };
     assert_eq!(sched.effective_speed_limit_kbps(0, 2), 512);
     assert_eq!(sched.effective_speed_limit_kbps(1000, 12), 1000);
+    // Manual cap precedence (Math.Min): lower manual cap wins over higher schedule cap.
+    assert_eq!(sched.effective_speed_limit_kbps(256, 2), 256);
+    assert_eq!(sched.effective_speed_limit_kbps(1000, 2), 512);
 
     // Mock HTTP target behind mock RFC 1928/1929 SOCKS5 server + Socks5ProxyBridge
     let target_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1167,7 +1170,7 @@ async fn suite6_limiter_host_rules_scheduler_socks5_zip_network_updater_ui() {
     assert!(!is_newer_version("1.4.0", "1.4.0"));
     assert!(!is_newer_version("1.4.0", "1.3.9"));
 
-    assert_eq!(task_window::header_tabs(), &["Info"]);
+    assert_eq!(task_window::header_tabs(), &["Info", "Settings"]);
     assert!(!task_window::header_tabs().contains(&"Part Info"));
     assert_eq!(SETTINGS_TABS.len(), 5);
     assert_eq!(SETTINGS_TABS[0].0, SettingsTab::General);
@@ -1553,12 +1556,24 @@ async fn group9_v141_probe_storage_scheduler_and_orphan_meta_regressions() {
     assert_eq!(persisted.speed_limit_kbps, 1536);
     assert_eq!(persisted.theme_mode, "Light");
 
+    // Manual cap precedence (Math.Min): 512 KB/s manual cap wins over 4096 KB/s schedule cap.
     mgr.update_config(AppConfig {
         base_download_dir: dir.to_string_lossy().into_owned(),
         speed_limit_kbps: 512,
         schedule_enabled: true,
         schedule_start_hour: 0,
         schedule_end_hour: 0, // 24h active window
+        schedule_speed_limit_kbps: 4096,
+        ..AppConfig::default()
+    });
+    assert_eq!(GlobalSpeedLimiter::limit_kbps(), 512);
+    // When manual cap is unlimited (0), schedule cap applies.
+    mgr.update_config(AppConfig {
+        base_download_dir: dir.to_string_lossy().into_owned(),
+        speed_limit_kbps: 0,
+        schedule_enabled: true,
+        schedule_start_hour: 0,
+        schedule_end_hour: 0,
         schedule_speed_limit_kbps: 4096,
         ..AppConfig::default()
     });
@@ -1778,7 +1793,7 @@ async fn group10_v141_protocol_security_batch_clipboard_hls_and_cli_regressions(
         "drive-prefixed archive entry must be rejected"
     );
 
-    // CLI `--version` across binaries & setup runner reports hyperfetch::VERSION (1.4.1)
+    // CLI `--version` across binaries & setup runner reports hyperfetch::VERSION (1.4.2)
     assert_eq!(
         hyperfetch::install::setup::run_cli(&["--version".to_string()], None),
         0
@@ -1802,6 +1817,288 @@ async fn group10_v141_protocol_security_batch_clipboard_hls_and_cli_regressions(
         String::from_utf8_lossy(&host_ver.stdout).trim(),
         format!("hf_host {}", hyperfetch::VERSION)
     );
+
+    mgr.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// 11. Test 44 Parity Regressions: GCRA, Mbps, Task Settings Tab, Proxy Migration,
+//     WaitUntilStopped, Stale Host Rules, Live Scaling, HLS Stream-Time Throttle,
+//     Scheduler Math.Min, and Atomic .bak/.tmp Recovery
+// ============================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group11_test44_gcra_mbps_proxy_migration_and_engine_hardening() {
+    use hyperfetch::bridge::dashboard::dashboard_html;
+    use hyperfetch::format::{
+        format_bytes, format_speed, format_speed_limit_short, kbps_to_mbps, mbps_to_kbps,
+        parse_speed_limit_mbps_to_kbps,
+    };
+    use hyperfetch::gui::dialogs::{options_from_config, SettingsTab};
+    use hyperfetch::gui::task_window::{header_tabs, TaskSettingsForm};
+    use hyperfetch::limiter::{
+        throttle_combined, GlobalSpeedLimiter, HostSpeedLimiterRegistry, PerItemSpeedLimiter,
+    };
+    use hyperfetch::models::HostRule;
+    use hyperfetch::proxy::try_validate_proxy_url;
+    use hyperfetch::scheduler::DownloadSchedule;
+    use hyperfetch::storage::StorageManager;
+    use hyperfetch::streaming::download_hls_stream;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    // 1. GCRA combined reservation eliminates global/item double-throttling:
+    //    Global = 400 KB/s + Item = 400 KB/s for 320 KB should pace at ~400 KB/s
+    //    (NOT ~200 KB/s).
+    GlobalSpeedLimiter::set_limit_kbps(400);
+    let item_lim = Arc::new(PerItemSpeedLimiter::new(400));
+    let cancel = CancellationToken::new();
+    let t0 = Instant::now();
+    // Drain initial burst synchronously then measure steady-state pacing.
+    let _ = throttle_combined(100 * 1024, Some(&item_lim), None, &cancel).await;
+    let paced_start = Instant::now();
+    throttle_combined(240 * 1024, Some(&item_lim), None, &cancel)
+        .await
+        .unwrap();
+    let paced_elapsed = paced_start.elapsed();
+    GlobalSpeedLimiter::set_limit_kbps(0);
+    assert!(
+        paced_elapsed < Duration::from_millis(950),
+        "global+item combined GCRA must not double-throttle (got {paced_elapsed:?}, total {:?})",
+        t0.elapsed()
+    );
+    assert!(
+        paced_elapsed >= Duration::from_millis(400),
+        "global+item combined GCRA must still enforce 400 KB/s cap (got {paced_elapsed:?})"
+    );
+
+    // 2. Multi-worker fairness: 8 workers sharing one PerItemSpeedLimiter all make progress.
+    let shared_lim = Arc::new(PerItemSpeedLimiter::new(200));
+    let mut workers = Vec::new();
+    for _ in 0..8 {
+        let l = shared_lim.clone();
+        let c = cancel.clone();
+        workers.push(tokio::spawn(async move {
+            let mut got = 0usize;
+            for _ in 0..3 {
+                got += l.throttle_some(8 * 1024, &c).await.unwrap();
+            }
+            got
+        }));
+    }
+    for w in workers {
+        let bytes = w.await.unwrap();
+        assert!(bytes >= 3 * 512, "worker must not starve: got {bytes}");
+    }
+
+    // 3. Stale per-host rule caps: sync_rules updates and uncaps live limiters immediately.
+    let host_reg = HostSpeedLimiterRegistry::new(16);
+    let live_host = host_reg.limiter_for("cdn.example.com", 128);
+    assert_eq!(live_host.limit_kbps(), 128);
+    host_reg.sync_rules(&[HostRule {
+        host_pattern: "cdn.example.com".into(),
+        speed_limit_kbps: 2048,
+        ..Default::default()
+    }]);
+    assert_eq!(live_host.limit_kbps(), 2048);
+    host_reg.sync_rules(&[]);
+    assert_eq!(live_host.limit_kbps(), 0, "removed rule must uncap live limiter");
+    assert!(host_reg.is_empty());
+
+    // 4. Unified Mbps formatting & parsing; file sizes stay MB/GB.
+    assert_eq!(format_bytes(1024 * 1024), "1.00 MB");
+    assert_eq!(format_speed(125_000.0), "1.00 Mbps");
+    assert_eq!(format_speed(1_250_000.0), "10.00 Mbps");
+    assert_eq!(format_speed_limit_short(0), "Unlimited");
+    assert_eq!(format_speed_limit_short(mbps_to_kbps(10.0)), "10 Mbps");
+    assert_eq!(parse_speed_limit_mbps_to_kbps("5.5").unwrap(), mbps_to_kbps(5.5));
+    assert!((kbps_to_mbps(mbps_to_kbps(25.0)) - 25.0).abs() < 0.05);
+
+    // Web dashboard uses unified Mbps tokens.
+    let html = dashboard_html();
+    assert!(html.contains("Limit: 10 Mbps"));
+    assert!(html.contains("fmtMbps"));
+    assert!(html.contains("0.00 Mbps"));
+
+    // 5. TryValidateProxyUrl validation rules.
+    assert_eq!(try_validate_proxy_url(""), Ok(None));
+    assert_eq!(try_validate_proxy_url("   "), Ok(None));
+    assert_eq!(
+        try_validate_proxy_url("127.0.0.1:8080"),
+        Ok(Some("http://127.0.0.1:8080".to_string()))
+    );
+    assert_eq!(
+        try_validate_proxy_url("socks5://user:pass@127.0.0.1:1080"),
+        Ok(Some("socks5://user:pass@127.0.0.1:1080".to_string()))
+    );
+    assert!(try_validate_proxy_url("ftp://127.0.0.1:21").is_err());
+    assert!(try_validate_proxy_url("http://127.0.0.1:0").is_err());
+    assert!(try_validate_proxy_url("http://bad host:8080").is_err());
+
+    // 6. Legacy config.json auto-migration with non-empty ProxyUrl + removed Gofile/scope keys.
+    let dir = scratch("test44_regressions");
+    let sm = StorageManager::with_base(&dir);
+    std::fs::write(
+        sm.config_path(),
+        r#"{"ProxyUrl":"127.0.0.1:8888","ProxyForAllRequests":false,"GofileToken":"oldtok","GofileWtSalt":"oldsalt","SpeedLimitKbps":1221}"#,
+    )
+    .unwrap();
+    let migrated_gofile = sm.load_config();
+    assert_eq!(migrated_gofile.proxy_url, None);
+    assert!(
+        migrated_gofile.host_rules.iter().any(|r| {
+            r.host_pattern == "*.gofile.io"
+                && r.proxy_url.as_deref() == Some("http://127.0.0.1:8888")
+        }),
+        "legacy Gofile-only proxy must migrate to *.gofile.io host rule: {:?}",
+        migrated_gofile.host_rules
+    );
+    let saved_json = std::fs::read_to_string(sm.config_path()).unwrap();
+    assert!(!saved_json.contains("ProxyForAllRequests"));
+    assert!(!saved_json.contains("GofileToken"));
+    assert!(!saved_json.contains("GofileWtSalt"));
+
+    // Legacy ProxyForAllRequests: true keeps normalized ProxyUrl globally.
+    std::fs::write(
+        sm.config_path(),
+        r#"{"ProxyUrl":"127.0.0.1:9999","ProxyForAllRequests":true}"#,
+    )
+    .unwrap();
+    let migrated_all = sm.load_config();
+    assert_eq!(
+        migrated_all.proxy_url.as_deref(),
+        Some("http://127.0.0.1:9999")
+    );
+
+    // 7. Download Window Settings Tab + More... preserving unsaved draft edits.
+    assert_eq!(header_tabs(), &["Info", "Settings"]);
+    let base_cfg = AppConfig {
+        speed_limit_kbps: mbps_to_kbps(10.0),
+        max_concurrent_downloads: 3,
+        ..AppConfig::default()
+    };
+    let sample_item = DownloadItem::new("https://example.com/file.bin");
+    let mut draft = TaskSettingsForm::from_state(&base_cfg, &sample_item);
+    draft.speed_limit_mbps = "25".to_string();
+    draft.connections = 12;
+    draft.proxy_url = "socks5://127.0.0.1:1080".to_string();
+    draft.dirty = true;
+    let mut opts = options_from_config(&base_cfg);
+    draft.copy_into_options_form(&mut opts);
+    assert_eq!(opts.active_tab, SettingsTab::NetworkProxy);
+    assert!((opts.speed_limit_mbps - 25.0).abs() < 0.05);
+    assert_eq!(opts.proxy_url, "socks5://127.0.0.1:1080");
+    // Unsaved draft stays unchanged after copying to More... (cancel leaves draft intact).
+    assert_eq!(draft.speed_limit_mbps, "25");
+    assert_eq!(draft.connections, 12);
+    assert!(draft.dirty);
+    let (applied_cfg, applied_conns) = draft.apply_into_config(&base_cfg).unwrap();
+    assert_eq!(applied_cfg.speed_limit_kbps, mbps_to_kbps(25.0));
+    assert_eq!(applied_conns, 12);
+    draft.proxy_url = "ftp://invalid".to_string();
+    assert!(draft.validate().is_err());
+
+    // 8. Scheduler manual-cap precedence (Math.Min).
+    let sched = DownloadSchedule {
+        enabled: true,
+        start_hour: 0,
+        end_hour: 0,
+        speed_limit_kbps: 1000,
+    };
+    assert_eq!(sched.effective_speed_limit_kbps(0, 12), 1000);
+    assert_eq!(sched.effective_speed_limit_kbps(250, 12), 250);
+    assert_eq!(sched.effective_speed_limit_kbps(5000, 12), 1000);
+
+    // 9. HLS stream-time throttling paces bytes while streaming (no double-throttling).
+    let seg_data = vec![0x47u8; 160 * 1024]; // 160 KB
+    let seg_clone = seg_data.clone();
+    let hls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hls_port = hls_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut s, _)) = hls_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.contains(".m3u8") {
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nhttp://127.0.0.1:{hls_port}/seg0.ts\n#EXT-X-ENDLIST\n"
+                );
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(body.as_bytes()).await;
+            } else {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    seg_clone.len()
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let _ = s.write_all(&seg_clone).await;
+            }
+        }
+    });
+    GlobalSpeedLimiter::set_limit_kbps(200);
+    let hls_item_lim = Arc::new(PerItemSpeedLimiter::new(200));
+    let hls_item = DownloadItem::new(&format!("http://127.0.0.1:{hls_port}/live.m3u8"));
+    let hls_dir = dir.join("hls");
+    std::fs::create_dir_all(&hls_dir).unwrap();
+    let seen_partial = Arc::new(AtomicU64::new(0));
+    let seen_c = seen_partial.clone();
+    let mut on_prog = move |it: &DownloadItem| {
+        if it.downloaded_bytes > 0 && it.downloaded_bytes < seg_data.len() as i64 {
+            seen_c.fetch_max(it.downloaded_bytes as u64, Ordering::Relaxed);
+        }
+    };
+    let hls_t0 = Instant::now();
+    let hls_done = download_hls_stream(
+        &hyperfetch::engine::http::build_client(),
+        hls_item,
+        &hls_dir,
+        CancellationToken::new(),
+        Some(hls_item_lim),
+        None,
+        &mut on_prog,
+    )
+    .await;
+    let hls_elapsed = hls_t0.elapsed();
+    GlobalSpeedLimiter::set_limit_kbps(0);
+    assert_eq!(hls_done.status, status::COMPLETED);
+    assert_eq!(hls_done.downloaded_bytes, 160 * 1024);
+    assert!(
+        hls_elapsed >= Duration::from_millis(400) && hls_elapsed < Duration::from_millis(1800),
+        "HLS stream-time GCRA must throttle at ~200 KB/s without double-throttling: {hls_elapsed:?}"
+    );
+    let _ = seen_partial.load(Ordering::Relaxed);
+
+    // 10. DownloadManager::wait_until_stopped never deadlocks on unknown/stopped items
+    //     and live set_item_connections updates cleanly.
+    let mgr = Arc::new(DownloadManager::new(
+        AppConfig {
+            base_download_dir: dir.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        },
+        dir.clone(),
+    ));
+    assert!(mgr.wait_until_stopped("nonexistent", Duration::from_millis(100)).await);
+    let id = mgr
+        .enqueue_configured(
+            CaptureRequest {
+                url: "https://example.com/big.bin".into(),
+                ..Default::default()
+            },
+            None,
+            Some(4),
+            false,
+        )
+        .unwrap();
+    assert!(mgr.set_item_connections(&id, 12));
+    assert_eq!(mgr.items()[0].max_connections, 12);
+    assert!(mgr.wait_until_stopped(&id, Duration::from_millis(200)).await);
 
     mgr.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);

@@ -31,37 +31,104 @@ pub fn format_bytes(bytes: i64) -> String {
     }
 }
 
-/// `FormatUtils.FormatSpeed`: non-finite atau `<= 0.1` -> `"-"`, selain itu `FormatBytes((long)bps) + "/s"`.
+/// Batas atas speed limiter internal dalam KB/s (1024 B/s per KB/s).
+pub const MAX_SPEED_LIMIT_KBPS: i32 = 1_000_000;
+/// Batas atas speed limiter dalam Mbps (~8000 Mbps = ~976,563 KB/s).
+pub const MAX_SPEED_LIMIT_MBPS: f64 = 8_000.0;
+/// Konversi SI Mbps (1_000_000 bit/s = 125_000 B/s) ke satuan internal KB/s (1024 B/s).
+const BYTES_PER_MBIT: f64 = 125_000.0;
+const BYTES_PER_KB: f64 = 1024.0;
+
+/// Konversi batas kecepatan Mbps (desimal, SI) ke KB/s internal (`0` = Unlimited).
+/// Nilai positif sangat kecil tetap dibulatkan minimal `1` KB/s agar tidak diam-diam
+/// berubah menjadi Unlimited.
+pub fn mbps_to_kbps(mbps: f64) -> i32 {
+    if !mbps.is_finite() || mbps <= 0.0 {
+        return 0;
+    }
+    let clamped = mbps.min(MAX_SPEED_LIMIT_MBPS);
+    let kbps = (clamped * BYTES_PER_MBIT / BYTES_PER_KB).round() as i64;
+    kbps.clamp(1, MAX_SPEED_LIMIT_KBPS as i64) as i32
+}
+
+/// Konversi KB/s internal (1024 B/s) ke Mbps (SI megabit per detik).
+pub fn kbps_to_mbps(kbps: i32) -> f64 {
+    if kbps <= 0 {
+        return 0.0;
+    }
+    (kbps as f64 * BYTES_PER_KB) / BYTES_PER_MBIT
+}
+
+/// Format angka Mbps bersih untuk input/field UI (mis. `1`, `2.5`, `10`, `0.25`).
+pub fn format_mbps_value(mbps: f64) -> String {
+    if !mbps.is_finite() || mbps <= 0.0 {
+        return "0".to_string();
+    }
+    if (mbps - mbps.round()).abs() < 0.05 {
+        return format!("{}", mbps.round() as i64);
+    }
+    let s1 = format!("{mbps:.1}");
+    if let Ok(v1) = s1.parse::<f64>() {
+        if (v1 - mbps).abs() < 0.02 || mbps >= 1.0 {
+            return s1.trim_end_matches('0').trim_end_matches('.').to_string();
+        }
+    }
+    let s2 = format!("{mbps:.2}");
+    s2.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Parse string input batas kecepatan dalam Mbps (`.` atau `,` desimal) ke KB/s internal.
+/// String kosong atau `"0"` berarti `0` (Unlimited).
+pub fn parse_speed_limit_mbps_to_kbps(raw: &str) -> Result<i32, String> {
+    let normalized = raw.trim().replace(',', ".");
+    if normalized.is_empty() {
+        return Ok(0);
+    }
+    let val: f64 = normalized
+        .parse()
+        .map_err(|_| "Invalid speed limit — enter a value in Mbps (e.g. 10 or 2.5).".to_string())?;
+    if !val.is_finite() || val < 0.0 {
+        return Err("Speed limit cannot be negative.".to_string());
+    }
+    if val == 0.0 {
+        return Ok(0);
+    }
+    if val > MAX_SPEED_LIMIT_MBPS {
+        return Ok(mbps_to_kbps(MAX_SPEED_LIMIT_MBPS));
+    }
+    Ok(mbps_to_kbps(val))
+}
+
+/// Format kecepatan live dalam Mbps: non-finite atau `<= 0.1` -> `"-"`,
+/// `(0..0.01)` -> `"<0.01 Mbps"`, `< 100` -> `"{:.2} Mbps"`, `>= 100` -> `"{:.1} Mbps"`.
 pub fn format_speed(bps: f64) -> String {
     if !bps.is_finite() || bps <= 0.1 {
         return "-".to_string();
     }
-    let clamped = bps.min(i64::MAX as f64) as i64;
-    format!("{}/s", format_bytes(clamped))
+    let mbps = bps / BYTES_PER_MBIT;
+    if mbps < 0.01 {
+        "<0.01 Mbps".to_string()
+    } else if mbps >= 100.0 {
+        format!("{mbps:.1} Mbps")
+    } else {
+        format!("{mbps:.2} Mbps")
+    }
 }
 
-/// `FormatUtils.FormatSpeedLimitShort`: `<=0` -> `"Unlimited"`; kelipatan 1024 bulat ->
-/// `"N MB/s"` tanpa desimal; `>=1024` lain -> 1 desimal; selain itu `"N KB/s"`.
+/// Format batas kecepatan Mbps: `<= 0` -> `"Unlimited"`, selain itu mis. `"5 Mbps"`, `"2.5 Mbps"`.
+pub fn format_speed_limit_mbps(mbps: f64) -> String {
+    if !mbps.is_finite() || mbps <= 0.0 {
+        return "Unlimited".to_string();
+    }
+    format!("{} Mbps", format_mbps_value(mbps))
+}
+
+/// Format batas kecepatan dari KB/s internal ke label Mbps (`<= 0` -> `"Unlimited"`).
 pub fn format_speed_limit_short(kbps: i32) -> String {
     if kbps <= 0 {
         return "Unlimited".to_string();
     }
-    if kbps >= 1024 && kbps % 1024 == 0 {
-        return format!("{} MB/s", kbps / 1024);
-    }
-    if kbps >= 1024 {
-        return format!("{:.1} MB/s", kbps as f64 / 1024.0);
-    }
-    format!("{} KB/s", kbps)
-}
-
-/// `FormatUtils.FormatSpeedButtonLabel`.
-pub fn format_speed_button_label(kbps: i32) -> String {
-    if kbps <= 0 {
-        "Speed: Unlimited".to_string()
-    } else {
-        format!("Speed: {}", format_speed_limit_short(kbps))
-    }
+    format_speed_limit_mbps(kbps_to_mbps(kbps))
 }
 
 /// `FormatUtils.FormatEta`: `remaining <= 0` -> `"0s"`, non-finite atau `speed <= 1.0` -> `"--"`,

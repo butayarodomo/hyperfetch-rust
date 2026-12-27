@@ -48,8 +48,8 @@ pub const SPEED_MENU_ID: u32 = 4;
 /// Id preset pertama di submenu speed.
 pub const SPEED_PRESET_ID_BASE: u32 = 101;
 
-/// Preset pembatas kecepatan dari C# (`src/MainForm.cs:581`): `[0,512,1024,2048,5120,10240]`.
-pub const SPEED_PRESETS_KBPS: [u32; 6] = [0, 512, 1024, 2048, 5120, 10240];
+/// Preset pembatas kecepatan dalam Mbps (diubah ke KB/s internal saat dikirim ke limiter).
+pub const SPEED_PRESETS_MBPS: [i32; 6] = [0, 1, 5, 10, 25, 50];
 
 /// Satu entri menu tray. `Item` bisa diklik; `Submenu` hanya wadah (id-nya bukan perintah);
 /// `Separator` menggambar garis pemisah (`ToolStripSeparator`, `:594`).
@@ -60,23 +60,22 @@ pub enum MenuEntry {
     Separator,
 }
 
-/// Label preset: `0` → `"Unlimited"`, selebihnya `FormatUtils.FormatSpeedLimitShort`
-/// (`src/Models.cs:472-483`, dipakai `:585`).
-pub fn preset_label(cap: u32) -> String {
-    if cap == 0 {
+/// Label preset Mbps: `0` → `"Unlimited"`, selainnya `"{mbps} Mbps"`.
+pub fn preset_label(mbps: i32) -> String {
+    if mbps <= 0 {
         "Unlimited".to_string()
     } else {
-        crate::format::format_speed_limit_short(cap as i32)
+        crate::format::format_speed_limit_mbps(mbps as f64)
     }
 }
 
 /// Daftar menu tray berurutan — dipakai [`start_tray`] membangun popup menu dan diuji
 /// headless terhadap C#. Urutan/label/id **jangan** diubah: id kembali dari `TrackPopupMenu`.
 pub fn menu_entries() -> Vec<MenuEntry> {
-    let presets = SPEED_PRESETS_KBPS
+    let presets = SPEED_PRESETS_MBPS
         .iter()
         .enumerate()
-        .map(|(index, cap)| (SPEED_PRESET_ID_BASE + index as u32, preset_label(*cap)))
+        .map(|(index, mbps)| (SPEED_PRESET_ID_BASE + index as u32, preset_label(*mbps)))
         .collect();
     vec![
         MenuEntry::Item {
@@ -118,10 +117,11 @@ pub fn command_for_id(id: u32) -> Option<TrayCommand> {
         5 => Some(TrayCommand::ToggleTheme),
         6 => Some(TrayCommand::Exit),
         id if id >= SPEED_PRESET_ID_BASE
-            && (id as usize - SPEED_PRESET_ID_BASE as usize) < SPEED_PRESETS_KBPS.len() =>
+            && (id as usize - SPEED_PRESET_ID_BASE as usize) < SPEED_PRESETS_MBPS.len() =>
         {
+            let mbps = SPEED_PRESETS_MBPS[(id - SPEED_PRESET_ID_BASE) as usize];
             Some(TrayCommand::SetSpeedLimit(
-                SPEED_PRESETS_KBPS[(id - SPEED_PRESET_ID_BASE) as usize],
+                crate::format::mbps_to_kbps(mbps as f64) as u32,
             ))
         }
         _ => None,

@@ -61,6 +61,9 @@ pub fn parse_proxy_spec(raw: &str) -> Result<ProxySpec, String> {
     if trimmed.is_empty() {
         return Err("Empty proxy URL".to_string());
     }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Proxy URL cannot contain whitespace or control characters".to_string());
+    }
     let normalized = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
@@ -72,6 +75,9 @@ pub fn parse_proxy_spec(raw: &str) -> Result<ProxySpec, String> {
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "Proxy URL missing host".to_string())?
         .to_string();
+    if parsed.port() == Some(0) {
+        return Err("Proxy URL port must be between 1 and 65535".to_string());
+    }
 
     let username = if !parsed.username().is_empty() {
         Some(decode_userinfo_part(parsed.username()))
@@ -96,6 +102,20 @@ pub fn parse_proxy_spec(raw: &str) -> Result<ProxySpec, String> {
             })
         }
         other => Err(format!("Unsupported proxy scheme: {other}")),
+    }
+}
+
+/// Validate and normalize an optional proxy URL (`None` when blank/whitespace).
+/// Matches C# `TryValidateProxyUrl`.
+pub fn try_validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let spec = parse_proxy_spec(trimmed)?;
+    match spec {
+        ProxySpec::Http { url, .. } => Ok(Some(url)),
+        ProxySpec::Socks5 { .. } => Ok(Some(trimmed.to_string())),
     }
 }
 

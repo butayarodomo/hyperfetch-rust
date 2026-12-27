@@ -15,7 +15,7 @@ use url::Url;
 
 use crate::format;
 use crate::integrity::{Durability, FileHasher, HashAlgorithmKind};
-use crate::limiter::{GlobalSpeedLimiter, TokenBucketLimiter};
+use crate::limiter::{throttle_some_combined, TokenBucketLimiter};
 use crate::models::{status, DownloadItem};
 use crate::storage::StorageManager;
 
@@ -631,6 +631,11 @@ pub async fn download_hls_stream(
 
     let started = Instant::now();
     let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
+    let mut speed_window_start = Instant::now();
+    let mut speed_window_bytes: u64 = 0;
+    let mut smoothed_bps: f64 = 0.0;
+    let mut last_progress_emit = Instant::now();
+    let mut last_byte_at = Instant::now();
 
     for seg in &media_segments {
         if cancel.is_cancelled() {
@@ -643,126 +648,219 @@ pub async fn download_hls_stream(
         for (k, v) in &item.headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let bytes = match tokio::select! {
+        let mut resp = match tokio::select! {
             _ = cancel.cancelled() => {
                 item.status = status::PAUSED.into();
                 item.speed_bps = 0.0;
                 storage.save_item_meta(&item);
                 return item;
             }
-            r = async {
-                let resp = req.send().await.map_err(|e| format!("HLS segment error: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("HLS segment HTTP {}", resp.status().as_u16()));
-                }
-                resp.bytes().await.map_err(|e| format!("HLS segment body error: {e}"))
-            } => r,
+            r = req.send() => r,
         } {
-            Ok(b) => b.to_vec(),
+            Ok(r) => {
+                if !r.status().is_success() {
+                    item.status = status::ERROR.into();
+                    item.speed_bps = 0.0;
+                    item.error_message = Some(format!("HLS segment HTTP {}", r.status().as_u16()));
+                    storage.save_item_meta(&item);
+                    return item;
+                }
+                r
+            }
             Err(e) => {
                 item.status = status::ERROR.into();
                 item.speed_bps = 0.0;
-                item.error_message = Some(e);
+                item.error_message = Some(format!("HLS segment error: {e}"));
                 storage.save_item_meta(&item);
                 return item;
             }
         };
 
-        if GlobalSpeedLimiter::throttle_token(bytes.len(), &cancel)
-            .await
-            .is_err()
-        {
-            item.status = status::PAUSED.into();
+        let is_aes128 = seg
+            .key
+            .as_ref()
+            .is_some_and(|k| k.method.eq_ignore_ascii_case("AES-128"));
+        let is_unsupported_key = seg
+            .key
+            .as_ref()
+            .is_some_and(|k| !k.method.eq_ignore_ascii_case("NONE") && !k.method.eq_ignore_ascii_case("AES-128"));
+        if is_unsupported_key {
+            let method = seg.key.as_ref().map(|k| k.method.as_str()).unwrap_or("");
+            item.status = status::ERROR.into();
             item.speed_bps = 0.0;
+            item.error_message = Some(format!("Unsupported HLS encryption method '{method}'"));
             storage.save_item_meta(&item);
             return item;
         }
-        if let Some(lim) = &item_limiter {
-            if lim.throttle(bytes.len(), &cancel).await.is_err() {
-                item.status = status::PAUSED.into();
-                item.speed_bps = 0.0;
-                storage.save_item_meta(&item);
-                return item;
-            }
-        }
-        if let Some(lim) = &host_limiter {
-            if lim.throttle(bytes.len(), &cancel).await.is_err() {
-                item.status = status::PAUSED.into();
-                item.speed_bps = 0.0;
-                storage.save_item_meta(&item);
-                return item;
-            }
-        }
 
-        let plain = match &seg.key {
-            None => bytes,
-            Some(k) if k.method.eq_ignore_ascii_case("NONE") => bytes,
-            Some(k) if k.method.eq_ignore_ascii_case("AES-128") => {
-                let key_bytes = if let Some(cached) = key_cache.get(&k.uri) {
-                    *cached
-                } else {
-                    let mut key_req = client.get(&k.uri);
-                    for (hk, hv) in &item.headers {
-                        key_req = key_req.header(hk.as_str(), hv.as_str());
-                    }
-                    let resp = match key_req.send().await {
-                        Ok(r) if r.status().is_success() => r,
-                        _ => {
-                            item.status = status::ERROR.into();
-                            item.error_message = Some("Failed to fetch HLS AES-128 key".to_string());
-                            storage.save_item_meta(&item);
-                            return item;
-                        }
-                    };
-                    let kb = resp.bytes().await.unwrap_or_default();
-                    if kb.len() != 16 {
+        // Stream chunk-by-chunk with combined GCRA throttling so bytes are paced in real
+        // time as they arrive (no full-segment unthrottled buffering, no double-throttling).
+        let mut encrypted_buf: Vec<u8> = Vec::new();
+        loop {
+            let chunk = match tokio::select! {
+                _ = cancel.cancelled() => {
+                    item.status = status::PAUSED.into();
+                    item.speed_bps = 0.0;
+                    storage.save_item_meta(&item);
+                    return item;
+                }
+                r = tokio::time::timeout(Duration::from_millis(500), resp.chunk()) => r,
+            } {
+                Ok(Ok(Some(c))) => c,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    item.status = status::ERROR.into();
+                    item.speed_bps = 0.0;
+                    item.error_message = Some(format!("HLS segment body error: {e}"));
+                    storage.save_item_meta(&item);
+                    return item;
+                }
+                Err(_) => {
+                    let idle = last_byte_at.elapsed();
+                    if idle >= Duration::from_secs(crate::engine::http::REQUEST_TIMEOUT_SECS) {
                         item.status = status::ERROR.into();
-                        item.error_message = Some("Invalid HLS AES-128 key length".to_string());
+                        item.speed_bps = 0.0;
+                        item.error_message =
+                            Some("HLS segment timed out waiting for data".to_string());
                         storage.save_item_meta(&item);
                         return item;
                     }
-                    let mut arr = [0u8; 16];
-                    arr.copy_from_slice(&kb);
-                    if key_cache.len() < 64 {
-                        key_cache.insert(k.uri.clone(), arr);
+                    if idle >= Duration::from_millis(1500) {
+                        smoothed_bps = 0.0;
+                        item.speed_bps = 0.0;
+                        on_progress(&item);
                     }
-                    arr
+                    continue;
+                }
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+
+            let mut off = 0usize;
+            while off < chunk.len() {
+                let remaining = chunk.len() - off;
+                let res = match throttle_some_combined(
+                    remaining,
+                    item_limiter.as_deref(),
+                    host_limiter.as_deref(),
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        item.status = status::PAUSED.into();
+                        item.speed_bps = 0.0;
+                        storage.save_item_meta(&item);
+                        return item;
+                    }
                 };
-                let iv = k.iv.unwrap_or_else(|| {
-                    let mut iv = [0u8; 16];
-                    iv[8..16].copy_from_slice(&seg.sequence.to_be_bytes());
-                    iv
-                });
-                match aes128_cbc_decrypt(&key_bytes, &iv, &bytes) {
-                    Ok(p) => p,
-                    Err(e) => {
+                let take = res.bytes.min(remaining);
+                if take < res.bytes {
+                    res.refund_bytes(
+                        res.bytes - take,
+                        item_limiter.as_deref(),
+                        host_limiter.as_deref(),
+                    );
+                }
+                if take == 0 {
+                    break;
+                }
+                let slice = &chunk[off..off + take];
+                if is_aes128 {
+                    encrypted_buf.extend_from_slice(slice);
+                } else {
+                    if let Err(e) = out_file.write_all(slice) {
                         item.status = status::ERROR.into();
-                        item.error_message = Some(e);
+                        item.error_message = Some(format!("HLS write error: {e}"));
                         storage.save_item_meta(&item);
                         return item;
                     }
+                    item.downloaded_bytes += slice.len() as i64;
+                }
+                off += take;
+                speed_window_bytes += take as u64;
+                last_byte_at = Instant::now();
+
+                let dt = speed_window_start.elapsed().as_secs_f64();
+                if dt >= 0.25 {
+                    let inst = speed_window_bytes as f64 / dt;
+                    let alpha = if inst < smoothed_bps * 0.5 { 0.65 } else { 0.45 };
+                    smoothed_bps = if smoothed_bps <= 0.0 {
+                        inst
+                    } else {
+                        smoothed_bps * (1.0 - alpha) + inst * alpha
+                    };
+                    item.speed_bps = smoothed_bps;
+                    speed_window_start = Instant::now();
+                    speed_window_bytes = 0;
+                }
+                if last_progress_emit.elapsed() >= Duration::from_millis(250) {
+                    if last_byte_at.elapsed() >= Duration::from_millis(1500) {
+                        smoothed_bps = 0.0;
+                        item.speed_bps = 0.0;
+                    }
+                    on_progress(&item);
+                    last_progress_emit = Instant::now();
                 }
             }
-            Some(k) => {
+        }
+
+        if is_aes128 {
+            let k = seg.key.as_ref().unwrap();
+            let key_bytes = if let Some(cached) = key_cache.get(&k.uri) {
+                *cached
+            } else {
+                let mut key_req = client.get(&k.uri);
+                for (hk, hv) in &item.headers {
+                    key_req = key_req.header(hk.as_str(), hv.as_str());
+                }
+                let resp = match key_req.send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    _ => {
+                        item.status = status::ERROR.into();
+                        item.error_message = Some("Failed to fetch HLS AES-128 key".to_string());
+                        storage.save_item_meta(&item);
+                        return item;
+                    }
+                };
+                let kb = resp.bytes().await.unwrap_or_default();
+                if kb.len() != 16 {
+                    item.status = status::ERROR.into();
+                    item.error_message = Some("Invalid HLS AES-128 key length".to_string());
+                    storage.save_item_meta(&item);
+                    return item;
+                }
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&kb);
+                if key_cache.len() < 64 {
+                    key_cache.insert(k.uri.clone(), arr);
+                }
+                arr
+            };
+            let iv = k.iv.unwrap_or_else(|| {
+                let mut iv = [0u8; 16];
+                iv[8..16].copy_from_slice(&seg.sequence.to_be_bytes());
+                iv
+            });
+            let plain = match aes128_cbc_decrypt(&key_bytes, &iv, &encrypted_buf) {
+                Ok(p) => p,
+                Err(e) => {
+                    item.status = status::ERROR.into();
+                    item.error_message = Some(e);
+                    storage.save_item_meta(&item);
+                    return item;
+                }
+            };
+            if let Err(e) = out_file.write_all(&plain) {
                 item.status = status::ERROR.into();
-                item.error_message = Some(format!(
-                    "Unsupported HLS encryption method '{}'",
-                    k.method
-                ));
+                item.error_message = Some(format!("HLS write error: {e}"));
                 storage.save_item_meta(&item);
                 return item;
             }
-        };
-
-        if let Err(e) = out_file.write_all(&plain) {
-            item.status = status::ERROR.into();
-            item.error_message = Some(format!("HLS write error: {e}"));
-            storage.save_item_meta(&item);
-            return item;
+            item.downloaded_bytes += plain.len() as i64;
         }
-        item.downloaded_bytes += plain.len() as i64;
-        let elapsed = started.elapsed().as_secs_f64().max(0.05);
-        item.speed_bps = item.downloaded_bytes as f64 / elapsed;
         on_progress(&item);
     }
 
